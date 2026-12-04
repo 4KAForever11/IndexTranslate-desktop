@@ -1,0 +1,22 @@
+{
+  "app": "IndexTranslate-desktop",
+  "version": "2.5.0",
+  "tag": "v2.5.0",
+  "name": "v2.5.0",
+  "page_url": "https://gitee.com/Oceanforever11/IndexTranslate-desktop/releases/tag/v2.5.0",
+  "notes": "## 2.5.0 — 更新源可选，GitHub + Gitee 双渠道\n\n### 新增\n\n- **更新源可选**（「关于」页 → 软件更新 → 更新源）\n\n  | 选项 | 实际尝试顺序 |\n  | --- | --- |\n  | 自动（默认） | 本地缓存 → GitHub 接口 → GitHub 静态清单 → Gitee 接口 → Gitee 清单 |\n  | 仅 GitHub | 本地缓存 → GitHub 接口 → GitHub 静态清单 |\n  | 仅 Gitee 镜像 | 本地缓存 → Gitee 接口 → Gitee 清单（完全不碰 `api.github.com`） |\n\n  国内网络打不开 GitHub、或提示「更新检查被限流（HTTP 403）」时，切到「仅 Gitee 镜像」即可。\n  查到结果后状态行会写明**实际命中的来源**（如「来源：Gitee 接口」），不用猜。\n  换更新源后旧缓存自动失效，不会拿上一个源的答案糊弄你。\n\n- **Gitee 镜像入口**：「关于」页新增 **Gitee 镜像** 按钮；「打开发布页」会跟着当前更新源走。\n\n### 变更\n\n- 官方渠道口径改为 **GitHub 为主渠道、Gitee 同步镜像**，「关于」页与 README 的防伪说明同步更新。\n- Gitee 发行版**不含 PDF 双语扩展**（单文件 136 MB，超过 Gitee 单附件 100 MB 上限）：\n  需要它请用「扩展中心 → 在线目录」（自动下载 + SHA-256 校验），或到 GitHub 发行版下载。\n- Gitee 的附件接口不返回 SHA-256，校验值由仓库里的 `updates/latest-gitee.json` 补齐\n  （内容与 GitHub 的 `updates/latest.json` 一致），下载后照样逐字节校验。\n\n### 升级\n\n直接覆盖安装目录即可（右上角关闭按钮退出后解压替换），或等「关于 → 软件更新」提示新版本后一键更新。\n从 2.4.0 升到 2.5.0 会正常收到提示。\n\n### 校验\n\n每个包的 SHA-256 见下表附件说明；也可以下载后自行 `certutil -hashfile <文件> SHA256` 对照。",
+  "assets": [
+    {
+      "name": "IndexTranslate-desktop-2.5.0-win64.zip",
+      "size": 62650688,
+      "sha256": "ab2168a497ca8f02d6d2a3e994242057e57dd7abfc2f73677e3106f90d5f169e",
+      "url": "https://gitee.com/Oceanforever11/IndexTranslate-desktop/releases/download/v2.5.0/IndexTranslate-desktop-2.5.0-win64.zip"
+    },
+    {
+      "name": "IndexTranslate-desktop-2.5.0-win64-onefile.exe",
+      "size": 62556743,
+      "sha256": "bac45b668a86a57ee372a35d5a734ee23f0ab4b3ddf0295388517720c1e33532",
+      "url": "https://gitee.com/Oceanforever11/IndexTranslate-desktop/releases/download/v2.5.0/IndexTranslate-desktop-2.5.0-win64-onefile.exe"
+    }
+  ]
+}

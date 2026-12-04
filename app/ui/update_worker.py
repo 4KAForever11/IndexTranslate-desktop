@@ -46,19 +46,27 @@ def updates_dir() -> Path:
 
 
 class UpdateCheckWorker(QThread):
-    """检查 GitHub Releases 有没有新版本。"""
+    """检查发行版有没有新版本（GitHub / Gitee / 自动）。"""
 
     checked = pyqtSignal(object)  # UpdateStatus
     failed = pyqtSignal(str)
 
-    def __init__(self, *, channel: str = "stable", force: bool = True, parent: Any = None) -> None:
+    def __init__(
+        self,
+        *,
+        channel: str = "stable",
+        source: str = "auto",
+        force: bool = True,
+        parent: Any = None,
+    ) -> None:
         super().__init__(parent)
         self._channel = channel or "stable"
+        self._source = source or "auto"
         self._force = force
 
     def run(self) -> None:  # noqa: D102
         try:
-            status = Updater(channel=self._channel).check(force=self._force)
+            status = Updater(channel=self._channel, source=self._source).check(force=self._force)
         except UpdateError as exc:
             self.failed.emit(str(exc))
             return

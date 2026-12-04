@@ -16,17 +16,20 @@ from typing import Any
 APP_NAME = "IndexTranslate desktop"
 APP_PROJECT = "IndexTranslate-desktop"
 APP_SLUG = "IndexTranslate"
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 
 API_BASE = "https://index-translate.bilibili.com/v1"
 SERVICE_HOME = "https://index-translate.bilibili.com/site/home.html"
 DEFAULT_MODEL = "Index-Translate-35B-A3B"
 
-# 官方分发渠道：只此一处。设置页与托盘都直接跳到这个地址，
+# 官方分发渠道：GitHub 为主，Gitee 同步镜像。关于页与托盘都直接跳到这两个地址，
 # 用户拿它核对下载来源，避免被同名改包的伪冒版本骗到。
 PROJECT_URL = "https://github.com/4KAForever11/IndexTranslate-desktop"
 PROJECT_RELEASES_URL = PROJECT_URL + "/releases"
 PROJECT_ISSUES_URL = PROJECT_URL + "/issues"
+# Gitee 镜像：仓库文件由作者手动同步，发行版与 GitHub 同步发布。
+PROJECT_GITEE_URL = "https://gitee.com/Oceanforever11/IndexTranslate-desktop"
+PROJECT_GITEE_RELEASES_URL = PROJECT_GITEE_URL + "/releases"
 # 扩展在线目录：仓库里的静态清单，扩展中心的「在线目录」直接读它。
 PROJECT_CATALOG_URL = (
     "https://raw.githubusercontent.com/4KAForever11/IndexTranslate-desktop/main/extensions/catalog.json"
@@ -178,6 +181,7 @@ DEFAULTS: dict[str, Any] = {
     "sync_last_result": "",
     # 自动更新
     "update_channel": "stable",
+    "update_source": "auto",         # auto（GitHub 优先）| github | gitee
     "update_check_on_start": True,   # 启动 6 秒后自动查一次（仅打包版）
     "update_checked_at": 0.0,
     "update_skip_version": "",

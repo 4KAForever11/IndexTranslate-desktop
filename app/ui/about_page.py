@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import (
+    ComboBox,
     FluentIcon,
     HyperlinkButton,
     InfoBar,
@@ -34,17 +35,33 @@ from qfluentwidgets import (
 from ..core import settings
 from ..core.config import (
     APP_PROJECT,
+    PROJECT_GITEE_RELEASES_URL,
+    PROJECT_GITEE_URL,
     PROJECT_RELEASES_URL,
     PROJECT_URL,
     SERVICE_HOME,
     VERSION,
     data_dir,
 )
+from ..core.updater import SOURCE_LABELS, SOURCES
 from .theme import Card, MutedLabel, PageWidget, TextLabel
 
 
 def _title_label(text: str) -> QLabel:
     return TextLabel(text, size=13, bold=True)
+
+
+_SOURCE_TEXT = {
+    "github-api": "GitHub 接口",
+    "github-manifest": "GitHub 静态清单",
+    "gitee-api": "Gitee 接口",
+    "gitee-manifest": "Gitee 镜像清单",
+}
+
+
+def _source_label(key: str) -> str:
+    """把 check() 命中的来源键翻成人话，让用户看得见到底是哪个源给的答案。"""
+    return _SOURCE_TEXT.get(key, key)
 
 
 class AboutPage(PageWidget):
@@ -136,20 +153,32 @@ class AboutPage(PageWidget):
         self.github_button = PrimaryPushButton(FluentIcon.GITHUB, "官方 GitHub 仓库")
         self.github_button.setToolTip(PROJECT_URL)
         self.github_button.clicked.connect(self._open_project_page)
-        releases_button = PushButton("下载与发行版")
-        releases_button.clicked.connect(self._open_releases_page)
+        self.releases_button = PushButton("下载与发行版")
+        self.releases_button.clicked.connect(self._open_releases_page)
+        self.gitee_button = PushButton("Gitee 镜像")
+        self.gitee_button.setToolTip(f"{PROJECT_GITEE_URL}\n国内网络打不开 GitHub 时用这个")
+        self.gitee_button.clicked.connect(self._open_gitee_page)
         service_button = HyperlinkButton(SERVICE_HOME, "服务主页")
         official_row.addWidget(self.github_button)
-        official_row.addWidget(releases_button)
+        official_row.addWidget(self.releases_button)
+        official_row.addWidget(self.gitee_button)
         official_row.addWidget(service_button)
         official_row.addStretch(1)
         body.addLayout(official_row)
 
         body.addWidget(
             MutedLabel(
-                f"仅此一个官方渠道：{PROJECT_URL}\n"
-                "本软件没有任何其他下载站点；遇到同名软件请核对本页地址与版本号，"
+                f"GitHub 为主渠道：{PROJECT_URL}\n"
+                f"Gitee 镜像同步：{PROJECT_GITEE_URL}\n"
+                "只有这两个地址；遇到同名软件请核对本页地址与版本号，"
                 "改包版本常伴随后门或广告注入。",
+                size=11,
+            )
+        )
+        body.addWidget(
+            MutedLabel(
+                f"Gitee 镜像的发行版不含 PDF 双语扩展（单文件超过 Gitee 100 MB 上限），"
+                "需要它请用「扩展中心 → 在线目录」安装，或去 GitHub 发行版下载。",
                 size=11,
             )
         )
@@ -173,11 +202,32 @@ class AboutPage(PageWidget):
         card, body = self._card("软件更新")
         body.addWidget(
             MutedLabel(
-                "读 GitHub Releases 判断新旧：后台下载并校验 SHA-256，"
+                "按所选更新源读发行版信息判断新旧：后台下载并校验 SHA-256，"
                 "再由临时脚本替换、自动重启。",
                 size=11,
             )
         )
+
+        source_row = QHBoxLayout()
+        source_row.setSpacing(8)
+        source_title = QVBoxLayout()
+        source_title.setSpacing(2)
+        source_title.addWidget(_title_label("更新源"))
+        source_title.addWidget(
+            MutedLabel(
+                "GitHub 接口对未登录请求限流（每小时 60 次／出口 IP）；"
+                "国内网络打不开或提示限流时，换成「仅 Gitee 镜像」。",
+                size=11,
+            )
+        )
+        source_row.addLayout(source_title, 1)
+        self.update_source_combo = ComboBox()
+        self.update_source_combo.setFixedWidth(268)
+        for value in SOURCES:
+            self.update_source_combo.addItem(SOURCE_LABELS[value], userData=value)
+        self.update_source_combo.currentIndexChanged.connect(self._on_update_source_changed)
+        source_row.addWidget(self.update_source_combo, 0, Qt.AlignmentFlag.AlignVCenter)
+        body.addLayout(source_row)
 
         info = QHBoxLayout()
         info.setSpacing(8)
@@ -187,8 +237,8 @@ class AboutPage(PageWidget):
         info.addStretch(1)
         self.update_page_button = PushButton("打开发布页")
         self.update_page_button.setFixedHeight(34)
-        self.update_page_button.setToolTip("手动下载：GitHub 接口限流时也能自己拿包")
-        self.update_page_button.clicked.connect(self._open_releases_page)
+        self.update_page_button.setToolTip("手动下载：接口限流或镜像不通时也能自己拿包（按当前更新源打开）")
+        self.update_page_button.clicked.connect(self._open_source_page)
         info.addWidget(self.update_page_button)
         self.update_check_button = PushButton("检查更新")
         self.update_check_button.setFixedHeight(34)
@@ -226,6 +276,19 @@ class AboutPage(PageWidget):
         self.version_label.setText(f"版本 {VERSION} · 本地运行的翻译客户端")
         self.update_version_label.setText(VERSION)
         self.update_auto_switch.setChecked(bool(settings.get("update_check_on_start", True)))
+        index = self.update_source_combo.findData(self._update_source())
+        if index >= 0:
+            self.update_source_combo.setCurrentIndex(index)
+
+    def _update_source(self) -> str:
+        value = str(settings.get("update_source", "auto") or "auto")
+        return value if value in SOURCES else "auto"
+
+    def _on_update_source_changed(self, _index: int) -> None:
+        settings.set("update_source", str(self.update_source_combo.currentData() or "auto"))
+        settings.save()
+        # 换源之后旧结果不可信（不同的接口、不同的缓存），提示重新查一次
+        self.update_state.setText("更新源已切换，点「检查更新」重新查一次。")
 
     def _on_update_auto_changed(self, checked: bool) -> None:
         settings.set("update_check_on_start", bool(checked))
@@ -266,6 +329,7 @@ class AboutPage(PageWidget):
         self.update_check_button.setEnabled(False)
         worker = UpdateCheckWorker(
             channel=str(settings.get("update_channel", "stable") or "stable"),
+            source=self._update_source(),
             force=force,
         )
         worker.checked.connect(self._on_update_checked)
@@ -282,18 +346,22 @@ class AboutPage(PageWidget):
         self.update_check_button.setEnabled(True)
 
     def _on_update_checked(self, status) -> None:
-        self.update_state.setText(status.message)
+        message = status.message
+        source = str(getattr(status, "source", "") or "")
+        if source:
+            message = f"{message}（来源：{_source_label(source)}）"
+        self.update_state.setText(message)
         self._last_status = status
         if not status.ok:
-            self._toast(InfoBar.error, "检查失败", status.message)
+            self._toast(InfoBar.error, "检查失败", message)
             return
         release = getattr(status, "release", None)
         if status.available and release is not None:
             self.update_state.setToolTip(str(getattr(release, "notes", ""))[:800])
-            self._toast(InfoBar.success, "发现新版本", status.message)
+            self._toast(InfoBar.success, "发现新版本", message)
             self._offer_update(release)
             return
-        self._toast(InfoBar.success, "已是最新", status.message)
+        self._toast(InfoBar.success, "已是最新", message)
 
     def _on_update_failed(self, message: str) -> None:
         self.update_state.setText(message + "（可点「打开发布页」手动下载）")
@@ -442,6 +510,16 @@ class AboutPage(PageWidget):
 
     def _open_releases_page(self) -> None:
         self._open_url(PROJECT_RELEASES_URL, "无法打开浏览器")
+
+    def _open_gitee_page(self) -> None:
+        self._open_url(PROJECT_GITEE_URL, "无法打开浏览器")
+
+    def _open_source_page(self) -> None:
+        """「打开发布页」跟着更新源走：只选 Gitee 的人不该被送到 GitHub。"""
+        if self._update_source() == "gitee":
+            self._open_url(PROJECT_GITEE_RELEASES_URL, "无法打开浏览器")
+            return
+        self._open_releases_page()
 
     def _open_url(self, url: str, error_title: str) -> None:
         from PyQt6.QtGui import QDesktopServices

@@ -23,8 +23,19 @@ from .config import APP_PROJECT, VERSION, data_dir
 
 GITHUB_API = "https://api.github.com"
 DEFAULT_REPO = "4KAForever11/IndexTranslate-desktop"
+GITEE_API = "https://gitee.com/api/v5"
+GITEE_REPO = "Oceanforever11/IndexTranslate-desktop"
 USER_AGENT = "IndexTranslate-Updater/1.0"
 CHECK_TIMEOUT = 25.0
+
+# 更新源：auto = GitHub 优先、失败退 Gitee；github / gitee = 只用那一个。
+# 有人能连 GitHub 不能连 Gitee，也有人正好相反，所以让用户自己选一个靠得住的。
+SOURCES = ("auto", "github", "gitee")
+SOURCE_LABELS = {
+    "auto": "自动（GitHub 优先，失败退 Gitee）",
+    "github": "仅 GitHub",
+    "gitee": "仅 Gitee 镜像",
+}
 
 # GitHub 对未认证请求按出口 IP 限流（每小时 60 次），国内运营商/校园网出口常被上百人共用，
 # 403 是常态。所以除了官方 API，还准备了一份由 tools/make_latest_json.py 生成的静态清单，
@@ -32,6 +43,11 @@ CHECK_TIMEOUT = 25.0
 MANIFEST_TEMPLATES = (
     "https://cdn.jsdelivr.net/gh/{repo}@main/updates/latest.json",
     "https://raw.githubusercontent.com/{repo}/main/updates/latest.json",
+)
+# Gitee 侧的等效清单：Gitee 发行版附件不带 SHA-256，这份清单补上了校验值。
+GITEE_MANIFEST_TEMPLATES = (
+    "https://gitee.com/{repo}/raw/main/updates/latest-gitee.json",
+    "https://gitee.com/{repo}/raw/main/updates/latest.json",
 )
 CACHE_TTL = 900.0   # 15 分钟内复用上次结果，避免每次启动都去撞限流
 
@@ -102,7 +118,8 @@ class ReleaseInfo:
             name=str(data.get("name") or tag),
             notes=str(data.get("body") or ""),
             page_url=str(data.get("html_url") or ""),
-            published_at=str(data.get("published_at") or ""),
+            # Gitee 的发行版接口给的是 created_at，没有 published_at
+            published_at=str(data.get("published_at") or data.get("created_at") or ""),
             prerelease=bool(data.get("prerelease")),
             assets=assets,
         )
@@ -168,6 +185,7 @@ class UpdateStatus:
     release: ReleaseInfo | None = None
     available: bool = False
     checked_at: float = 0.0
+    source: str = ""        # github-api / github-manifest / gitee-api / gitee-manifest
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -176,11 +194,12 @@ class UpdateStatus:
             "available": self.available,
             "version": self.release.version if self.release else "",
             "checked_at": self.checked_at,
+            "source": self.source,
         }
 
 
 class Updater:
-    """GitHub Releases 检查 + 资产下载 + 替换脚本生成。"""
+    """按选定更新源查最新版 → 下载资产 → 生成替换脚本。"""
 
     def __init__(
         self,
@@ -191,6 +210,10 @@ class Updater:
         timeout: float = CHECK_TIMEOUT,
         api_base: str = GITHUB_API,
         manifest_urls: tuple[str, ...] | None = None,
+        source: str = "auto",
+        gitee_repo: str = GITEE_REPO,
+        gitee_api_base: str = GITEE_API,
+        gitee_manifest_urls: tuple[str, ...] | None = None,
     ) -> None:
         self.repo = repo
         self.current_version = current_version
@@ -202,6 +225,14 @@ class Updater:
             if manifest_urls is not None
             else tuple(template.format(repo=repo) for template in MANIFEST_TEMPLATES)
         )
+        self.source = source if source in SOURCES else "auto"
+        self.gitee_repo = gitee_repo
+        self.gitee_api_base = gitee_api_base.rstrip("/")
+        self.gitee_manifest_urls = (
+            gitee_manifest_urls
+            if gitee_manifest_urls is not None
+            else tuple(template.format(repo=gitee_repo) for template in GITEE_MANIFEST_TEMPLATES)
+        )
 
     # ------------------------------------------------------------------ 查询
     def _headers(self) -> dict[str, str]:
@@ -211,17 +242,25 @@ class Updater:
         }
 
     @staticmethod
+    def _gitee_headers() -> dict[str, str]:
+        return {
+            "Accept": "application/json",
+            "User-Agent": USER_AGENT,
+        }
+
+    @staticmethod
     def _rate_limit_message() -> str:
         return (
             "GitHub 接口限流（HTTP 403）：未登录请求按出口 IP 每小时只给 60 次，"
-            "共享网络的出口很容易用光。可以稍后再试，或点「打开发布页」手动下载。"
+            "共享网络的出口很容易用光。可以稍后再试、把更新源换成「Gitee 镜像」，"
+            "或点「打开发布页」手动下载。"
         )
 
-    def _get(self, path: str) -> Any:
-        url = f"{self.api_base}{path}"
+    def _get(self, path: str, *, base: str | None = None, headers: dict[str, str] | None = None) -> Any:
+        url = f"{base or self.api_base}{path}"
         try:
             with new_client(self.timeout) as client:
-                response = client.get(url, headers=self._headers())
+                response = client.get(url, headers=headers or self._headers())
         except httpx.HTTPError as exc:
             raise UpdateError(f"连接更新服务器失败：{exc}") from exc
         if response.status_code == 404:
@@ -264,6 +303,77 @@ class Updater:
             raise UpdateError("；".join(errors))
         return None
 
+    # ------------------------------------------------------------------ Gitee
+    def latest_gitee(self) -> ReleaseInfo | None:
+        """Gitee 发行版接口（公开仓库无需 token）。"""
+        data = self._get(
+            f"/repos/{self.gitee_repo}/releases/latest",
+            base=self.gitee_api_base,
+            headers=self._gitee_headers(),
+        )
+        if not isinstance(data, dict):
+            return None
+        return ReleaseInfo.from_json(data)
+
+    def manifest_gitee(self) -> ReleaseInfo | None:
+        """Gitee 仓库里的静态清单：发行版附件不带 SHA-256，校验值从这里补。"""
+        errors: list[str] = []
+        for url in self.gitee_manifest_urls:
+            try:
+                return ReleaseInfo.from_manifest(self._get_manifest(url))
+            except UpdateError as exc:
+                errors.append(f"{url.split('/')[2]}：{exc}")
+        if errors:
+            raise UpdateError("；".join(errors))
+        return None
+
+    def _enrich_assets(self, release: ReleaseInfo) -> ReleaseInfo:
+        """用仓库清单补齐 Gitee 发行版缺失的信息（失败就算了，不阻塞检查）。
+
+        Gitee 的附件对象只有名字和下载地址：既没有 `sha256`，也没有 `size`。
+        缺校验值就没法验证下载完整性，缺体积界面上会显示「0.0 MB」，
+        所以这两样都从 `latest-gitee.json` 里补。
+        """
+        need_digest = any(not asset.digest for asset in release.assets)
+        need_size = any(not asset.size for asset in release.assets)
+        if not release.assets or not (need_digest or need_size):
+            return release
+        try:
+            manifest = self.manifest_gitee()
+        except UpdateError:
+            return release
+        if manifest is None or manifest.tag != release.tag:
+            return release
+        known = {asset.name: asset for asset in manifest.assets}
+        for asset in release.assets:
+            source = known.get(asset.name)
+            if source is None:
+                continue
+            if not asset.digest and source.digest:
+                asset.digest = source.digest
+            if not asset.size and source.size:
+                asset.size = source.size
+        return release
+
+    def _attempts(self) -> list[tuple[str, str, Callable[[], "ReleaseInfo | None"]]]:
+        """按当前更新源排出尝试顺序：(来源标记, 提示语, 取数函数)。"""
+        if self.source == "github":
+            return [
+                ("github-api", "", self.latest),
+                ("github-manifest", "（GitHub 接口不可用，已改用静态清单）", self.manifest),
+            ]
+        if self.source == "gitee":
+            return [
+                ("gitee-api", "", self.latest_gitee),
+                ("gitee-manifest", "（Gitee 接口不可用，已改用镜像清单）", self.manifest_gitee),
+            ]
+        return [
+            ("github-api", "", self.latest),
+            ("github-manifest", "（GitHub 接口不可用，已改用静态清单）", self.manifest),
+            ("gitee-api", "（GitHub 不可用，已改用 Gitee 镜像）", self.latest_gitee),
+            ("gitee-manifest", "（GitHub 不可用，已改用 Gitee 镜像清单）", self.manifest_gitee),
+        ]
+
     # ------------------------------------------------------------------ 缓存
     def _cache_path(self) -> Path:
         return Path(data_dir()) / "update_cache.json"
@@ -277,6 +387,8 @@ class Updater:
             return None
         if data.get("current") != self.current_version:
             return None
+        if (data.get("source") or "auto") != self.source:
+            return None      # 换了更新源就别复用上一来源的结果
         try:
             age = time.time() - float(data.get("checked_at") or 0)
         except (TypeError, ValueError):
@@ -286,9 +398,10 @@ class Updater:
         release = data.get("release")
         return release if isinstance(release, dict) else None
 
-    def _write_cache(self, release: ReleaseInfo) -> None:
+    def _write_cache(self, release: ReleaseInfo, source: str = "") -> None:
         payload = {
             "current": self.current_version,
+            "source": self.source,
             "checked_at": round(time.time(), 3),
             "release": {
                 "tag": release.tag,
@@ -298,6 +411,7 @@ class Updater:
                 "page_url": release.page_url,
                 "published_at": release.published_at,
                 "prerelease": release.prerelease,
+                "_source": source,
                 "assets": [
                     {"name": asset.name, "url": asset.url, "size": asset.size, "sha256": asset.digest}
                     for asset in release.assets
@@ -329,10 +443,10 @@ class Updater:
             return None
         return ReleaseInfo.from_json(data)
 
-    def _status(self, release: ReleaseInfo | None, note: str = "") -> UpdateStatus:
+    def _status(self, release: ReleaseInfo | None, note: str = "", source: str = "") -> UpdateStatus:
         checked_at = round(time.time(), 3)
         if release is None:
-            return UpdateStatus(ok=True, message="还没有发布任何版本。", checked_at=checked_at)
+            return UpdateStatus(ok=True, message="还没有发布任何版本。", checked_at=checked_at, source=source)
         available = is_newer(release.version, self.current_version)
         if not available:
             return UpdateStatus(
@@ -340,6 +454,7 @@ class Updater:
                 message=f"已是最新版本 {self.current_version}。{note}",
                 release=release,
                 checked_at=checked_at,
+                source=source,
             )
         return UpdateStatus(
             ok=True,
@@ -347,42 +462,42 @@ class Updater:
             release=release,
             available=True,
             checked_at=checked_at,
+            source=source,
         )
 
     def check(self, *, force: bool = False, use_cache: bool = True) -> UpdateStatus:
         """查最新版本。
 
-        顺序：本地缓存（15 分钟内）→ GitHub API → 仓库里的静态清单（jsDelivr → raw）。
-        ``force=True`` 会跳过缓存和前两步的重试，用于用户手动点「检查更新」。
+        顺序：本地缓存（15 分钟内）→ 按「更新源」依次尝试（见 ``_attempts``）。
+        auto 是 GitHub API → GitHub 静态清单 → Gitee 接口 → Gitee 清单；
+        选了「仅 Gitee」就完全不碰 GitHub，国内网络下反而更稳。
+        ``force=True`` 跳过缓存，用于用户手动点「检查更新」。
         """
         if use_cache and not force:
             cached = self._read_cache()
             if cached is not None:
-                return self._status(ReleaseInfo.from_manifest(cached), note="（15 分钟内已检查过）")
+                return self._status(
+                    ReleaseInfo.from_manifest(cached),
+                    note="（15 分钟内已检查过）",
+                    source=str(cached.get("_source") or ""),
+                )
 
-        api_error: UpdateError | None = None
-        release: ReleaseInfo | None = None
-        try:
-            release = self.latest()
-        except UpdateError as exc:
-            api_error = exc
-
-        note = ""
-        if release is None:
+        errors: list[str] = []
+        for key, note, fetch in self._attempts():
             try:
-                release = self.manifest()
-                note = "（GitHub 接口不可用，已改用镜像清单）"
-                api_error = None
+                release = fetch()
             except UpdateError as exc:
-                if api_error is None:
-                    api_error = exc
-                else:
-                    api_error = UpdateError(f"{api_error} 镜像也失败：{exc}")
+                errors.append(f"{key}：{exc}")
+                continue
+            if release is None:
+                errors.append(f"{key}：没有返回任何版本")
+                continue
+            if key.startswith("gitee"):
+                release = self._enrich_assets(release)
+            self._write_cache(release, source=key)
+            return self._status(release, note, source=key)
 
-        if release is None:
-            raise api_error or UpdateError("更新检查失败。")
-        self._write_cache(release)
-        return self._status(release, note)
+        raise UpdateError("；".join(errors) or "更新检查失败。")
 
     # ------------------------------------------------------------------ 下载
     def download(

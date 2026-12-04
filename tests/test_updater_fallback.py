@@ -81,7 +81,8 @@ class FallbackTests(unittest.TestCase):
         self.assertTrue(status.ok)
         self.assertTrue(status.available)
         self.assertEqual(status.release.version, "9.9.9")
-        self.assertIn("镜像清单", status.message)
+        self.assertIn("静态清单", status.message)
+        self.assertEqual(status.source, "github-manifest")
 
     def test_manifest_only_used_when_api_fails(self) -> None:
         updater = Updater(current_version="2.0.0")
@@ -90,7 +91,8 @@ class FallbackTests(unittest.TestCase):
         ) as manifest:
             status = updater.check(force=True)
         manifest.assert_not_called()
-        self.assertNotIn("镜像清单", status.message)
+        self.assertNotIn("静态清单", status.message)
+        self.assertEqual(status.source, "github-api")
 
     def test_both_sources_failing_reports_both(self) -> None:
         updater = Updater(current_version="2.0.0")
@@ -100,7 +102,73 @@ class FallbackTests(unittest.TestCase):
             with self.assertRaises(UpdateError) as ctx:
                 updater.check(force=True)
         self.assertIn("限流了", str(ctx.exception))
-        self.assertIn("镜像也失败", str(ctx.exception))
+        self.assertIn("镜像挂了", str(ctx.exception))
+
+
+class SourceSelectionTests(unittest.TestCase):
+    """更新源：auto / 仅 GitHub / 仅 Gitee，以及换了源之后缓存必须失效。"""
+
+    def setUp(self) -> None:
+        self.tmp = Path("test_updater_source_tmp")
+        self.tmp.mkdir(exist_ok=True)
+        patcher = mock.patch("app.core.updater.data_dir", return_value=str(self.tmp))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self) -> None:
+        for item in sorted(self.tmp.glob("*")):
+            item.unlink(missing_ok=True)
+        self.tmp.rmdir()
+
+    def test_gitee_source_never_touches_github(self) -> None:
+        updater = Updater(current_version="2.0.0", source="gitee")
+        with mock.patch.object(updater, "latest") as github_api, mock.patch.object(
+            updater, "manifest"
+        ) as github_manifest, mock.patch.object(
+            updater, "latest_gitee", return_value=_api_release()
+        ):
+            status = updater.check(force=True)
+        github_api.assert_not_called()
+        github_manifest.assert_not_called()
+        self.assertTrue(status.available)
+        self.assertEqual(status.source, "gitee-api")
+
+    def test_auto_falls_back_to_gitee_after_github(self) -> None:
+        updater = Updater(current_version="2.0.0", source="auto")
+        with mock.patch.object(updater, "latest", side_effect=UpdateError("限流")), mock.patch.object(
+            updater, "manifest", side_effect=UpdateError("清单挂了")
+        ), mock.patch.object(updater, "latest_gitee", return_value=_api_release()), mock.patch.object(
+            updater, "_enrich_assets", side_effect=lambda release: release
+        ):
+            status = updater.check(force=True)
+        self.assertTrue(status.available)
+        self.assertEqual(status.source, "gitee-api")
+        self.assertIn("Gitee 镜像", status.message)
+
+    def test_unknown_source_falls_back_to_auto(self) -> None:
+        self.assertEqual(Updater(current_version="2.0.0", source="ftp").source, "auto")
+
+    def test_cache_is_ignored_when_source_changed(self) -> None:
+        first = Updater(current_version="2.0.0", source="auto")
+        with mock.patch.object(first, "latest", return_value=_api_release()):
+            first.check(force=True)
+        other = Updater(current_version="2.0.0", source="gitee")
+        with mock.patch.object(other, "latest_gitee", return_value=_api_release()) as gitee:
+            other.check()
+        gitee.assert_called_once()
+
+    def test_gitee_manifest_fills_missing_digest_and_size(self) -> None:
+        updater = Updater(current_version="2.0.0", source="gitee")
+        release = _api_release()
+        release.assets = [
+            Asset(name="IndexTranslate-desktop-9.9.9-win64.zip", url="u1", size=0, digest="")
+        ]
+        with mock.patch.object(
+            updater, "manifest_gitee", return_value=ReleaseInfo.from_manifest(dict(MANIFEST))
+        ):
+            filled = updater._enrich_assets(release)
+        self.assertEqual(filled.assets[0].digest, "a" * 64)
+        self.assertEqual(filled.assets[0].size, 123)
 
 
 class CacheTests(unittest.TestCase):

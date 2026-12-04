@@ -62,9 +62,9 @@
 | 窗口置顶 | 一键置顶，对照文档翻译时不会被盖住 |
 | 扩展中心 | PDF 双语对照 / 本地 OCR 原位贴片 / 系统音频实时字幕，按需下载安装，跑在独立子进程里 |
 | 在线目录 | 扩展中心内置清单，一键安装/更新，下载后校验 SHA-256；默认读本仓库，可换镜像地址 |
-| 官方渠道 | 「关于」页（导航底部，设置下面）与托盘菜单内置官方 GitHub 按钮，便于核对来源、识别改包 |
+| 官方渠道 | 「关于」页（导航底部，设置下面）与托盘菜单内置官方入口：GitHub 主仓库、发行版、**Gitee 镜像**，便于核对来源、识别改包 |
 | 跨设备同步 | 术语表、风格预设与偏好打包成 JSON 快照走 WebDAV，按 `uuid` 合并、软删除，密码用 DPAPI 加密 |
-| 检查更新 | 「关于」页一键检查 → 后台下载（断点续传 + SHA-256 校验）→ 临时脚本替换并**自动重启**；默认启动时自动检查，绿色版与单文件版各自挑对应资产 |
+| 检查更新 | 「关于」页一键检查 → 后台下载（断点续传 + SHA-256 校验）→ 临时脚本替换并**自动重启**；**更新源可选**（自动 / 仅 GitHub / 仅 Gitee 镜像），绿色版与单文件版各自挑对应资产 |
 | 扩展更新 | 扩展中心显示「M 个可更新」，**全部更新**按队列逐个装；单个扩展也可只更新自己 |
 | 界面语言 | 简体中文 / 繁體中文 / English 词表切换（导航与主要按钮） |
 | 深浅色主题 | 左下角常驻切换按钮（`Ctrl + Shift + D`），也可跟随系统或指定；Windows 11 上可开 Mica 云母材质 |
@@ -84,7 +84,8 @@
 
 ## 下载与安装
 
-前往 **[发行版](https://github.com/4KAForever11/IndexTranslate-desktop/releases)** 下载：
+前往 **[发行版](https://github.com/4KAForever11/IndexTranslate-desktop/releases)** 下载
+（国内打不开 GitHub 时用 **[Gitee 镜像发行版](https://gitee.com/Oceanforever11/IndexTranslate-desktop/releases)**，每次发版同步）：
 
 | 产物 | 适用场景 | 说明 |
 | --- | --- | --- |
@@ -98,11 +99,15 @@ IndexTranslate-desktop/
 └─ IndexTranslate-desktop.exe   ← 双击运行
 ```
 
-> **防伪提示**：本软件只有两个官方渠道——本 README 所在的
+> **防伪提示**：**GitHub 为主渠道**——
 > [GitHub 仓库](https://github.com/4KAForever11/IndexTranslate-desktop) 和它的
-> [发行版页面](https://github.com/4KAForever11/IndexTranslate-desktop/releases)。
-> 没有任何「高速下载站」「网盘分流」「绿色版」。
-> 程序内左侧导航底部的 **关于** 页和托盘菜单里都有 **官方 GitHub 仓库** 按钮，点开对照一下地址即可；
+> [发行版页面](https://github.com/4KAForever11/IndexTranslate-desktop/releases)；
+> **Gitee 为同步镜像**——
+> [Gitee 仓库](https://gitee.com/Oceanforever11/IndexTranslate-desktop) 和它的
+> [发行版页面](https://gitee.com/Oceanforever11/IndexTranslate-desktop/releases)
+> （国内网络打不开 GitHub 时用这个，发行说明里附了每个包的 SHA-256 方便核对）。
+> 只有这两个渠道，没有任何「高速下载站」「网盘分流」「绿色版」。
+> 程序内左侧导航底部的 **关于** 页和托盘菜单里都有官方入口，点开对照一下地址即可；
 > 遇到同名软件请核对地址与版本号——被改包的程序常伴随广告注入或后门。
 
 ---
@@ -261,11 +266,22 @@ DLL / OpenMP 还会互相打架；更要命的是，推理库一旦段错误，�
 
 1. **检查**（`app/core/updater.py`）：按语义版本比较，只在你比发布版旧时才提示。
    默认 **启动时自动检查**（可在卡片里关掉，关掉后仍能手动点「检查更新」）。
-   查询分三层，任何一层拿到结果都算成功：
-   - **本地缓存**：15 分钟内查过就直接复用（启动时的自动检查走这条）；
-   - **GitHub 官方接口**：正常时读 Releases，能带出发布说明；
-   - **仓库里的静态清单** `updates/latest.json`：限流 / 断网 / 被墙时改读它（jsDelivr → raw），
-     同样有版本号、包名、体积、`sha256` 和下载地址。
+   卡片上还有 **更新源** 选择器（写进 `update_source`）：
+
+   | 更新源 | 实际尝试顺序 |
+   | --- | --- |
+   | 自动（默认） | 本地缓存 → GitHub 接口 → GitHub 静态清单 → Gitee 接口 → Gitee 清单 |
+   | 仅 GitHub | 本地缓存 → GitHub 接口 → GitHub 静态清单 |
+   | 仅 Gitee 镜像 | 本地缓存 → Gitee 接口 → Gitee 清单（**完全不碰** `api.github.com`） |
+
+   - **本地缓存**：15 分钟内查过就直接复用（启动时的自动检查走这条）；换了更新源就不会复用旧结果；
+   - **GitHub 接口**：正常时读 Releases，能带出发布说明；
+   - **静态清单** `updates/latest.json`：限流 / 断网 / 被墙时改读它（jsDelivr → raw），
+     同样有版本号、包名、体积、`sha256` 和下载地址；
+   - **Gitee 接口 / 清单**：国内网络下最稳的一条。Gitee 的附件接口不返回 `sha256`，
+     所以校验值由 `updates/latest-gitee.json` 补齐（内容与 GitHub 那份一致）。
+
+   查到结果后状态行会写明**实际命中的来源**（例如「来源：Gitee 接口」），不用猜。
 2. **下载**（`app/ui/update_worker.py`）：按当前安装形态挑资产——绿色版挑 `…-win64.zip`，
    单文件版挑 `…-win64-onefile.exe`，走后台线程，卡片里有进度条，支持断点续传（`.part`）。
    下完先用发布清单里的 `sha256:` 摘要校验，对不上直接删文件报错。
@@ -274,8 +290,8 @@ DLL / OpenMP 还会互相打架；更要命的是，推理库一旦段错误，�
 
 > **为什么会看到「更新检查被限流（HTTP 403）」**：`api.github.com` 对未登录请求按**出口 IP**
 > 限流，每小时 60 次。运营商、校园网、公司网络常常成百上千人共用出口，额度几分钟就被用光。
-> 这就是为什么第 1/3 层存在；限流时状态栏会写明「已改用镜像清单」，卡片上还常驻一个
-> **打开发布页** 按钮，完全不经过 API 也能下载安装包。
+> 所以有了静态清单和 Gitee 两条兜底；实在都连不上，卡片上常驻的 **打开发布页** 按钮
+> 会按当前更新源打开对应站点，完全不经过接口也能下载安装包。
 
 <img src="doc/screenshots/about.png" alt="关于页：版本与来源、软件更新" width="860">
 
@@ -653,7 +669,8 @@ python -m unittest discover -s tests
 - 在线目录默认走 `raw.githubusercontent.com`，该域名在国内可能被墙；程序会自动改用 jsDelivr 镜像重试一次，两者都不通时显示「无法访问扩展目录」，可用 **换地址** 换成自己的镜像（任何托管同格式 JSON 的地址都行），或直接用「安装扩展」选本地 zip。
 - 原位贴片是按识别框盖一块背景色的文字，不是真正的图像重绘：底色跳变、渐变、花纹背景上会有可见的方块感；复杂排版（旋转文字、竖排、艺术字）识别框会偏。
 - 同步是「文件级」的：同一账号在多台机器同时改同一条术语，只有 `updated_at` 更新的那份生效，另一份会被覆盖（有 `.bak` 可回滚，但不做逐字段合并）。
-- 检查更新会优先走 GitHub 官方接口，限流或不通时自动回落到仓库里的 `updates/latest.json`（jsDelivr → raw）；三层全部失败才会报错，此时仍可用卡片上的 **打开发布页** 手动下载。仓库没有 Release 也没有清单时，只能看到失败提示。
+- 检查更新按「更新源」依次尝试：`自动` 是 GitHub 接口 → GitHub 静态清单（`updates/latest.json`，jsDelivr → raw）→ Gitee 接口 → Gitee 清单；选 `仅 Gitee 镜像` 就完全不碰 `api.github.com`。四条全失败才报错，此时仍可用卡片上的 **打开发布页** 手动下载。
+- Gitee 发行版**不含 PDF 双语扩展**：单文件 136 MB，超过 Gitee 单附件 100 MB 上限。需要它请用「扩展中心 → 在线目录」（自动下载并校验 SHA-256），或去 GitHub 发行版下载。
 - 界面语言词表目前只覆盖导航与主要按钮，正文提示语、错误说明仍为中文。
 
 ---
