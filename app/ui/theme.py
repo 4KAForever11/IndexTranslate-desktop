@@ -67,6 +67,15 @@ def colors() -> dict[str, str]:
     return DARK if is_dark() else LIGHT
 
 
+def toggle_target(dark: bool) -> str:
+    """左下角切换按钮按一下要去哪种主题。
+
+    语义是「我现在就要另一种」：即使当前是「跟随系统」，按下也落到显式值上，
+    否则系统正好是深色时按钮会看起来毫无反应。
+    """
+    return "light" if dark else "dark"
+
+
 _LISTENERS: list[Callable[[], None]] = []
 _connected = False
 

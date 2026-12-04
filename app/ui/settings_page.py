@@ -1,13 +1,12 @@
-"""Settings: service, translation behaviour, appearance, local proxy, about."""
+"""Settings: behaviour, translation core, sync, system integration, local proxy.
+
+Version info, the official channel and the self-updater live on the 关于 page.
+"""
 
 from __future__ import annotations
 
-import os
-import sys
-from pathlib import Path
-
-from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QDesktopServices, QFont, QGuiApplication
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -17,14 +16,11 @@ from PyQt6.QtWidgets import (
 from qfluentwidgets import (
     ComboBox,
     DoubleSpinBox,
-    FluentIcon,
-    HyperlinkButton,
     InfoBar,
     InfoBarPosition,
     LineEdit,
     PasswordLineEdit,
     PrimaryPushButton,
-    ProgressBar,
     PushButton,
     SmoothScrollArea,
     SpinBox,
@@ -37,16 +33,7 @@ from qfluentwidgets import (
 from ..core import i18n, settings
 from ..core.autostart import AutostartError, is_enabled as autostart_enabled
 from ..core.autostart import set_enabled as set_autostart
-from ..core.config import (
-    API_BASE,
-    APP_PROJECT,
-    MODELS,
-    PROJECT_RELEASES_URL,
-    PROJECT_URL,
-    SERVICE_HOME,
-    VERSION,
-    data_dir,
-)
+from ..core.config import API_BASE, MODELS
 from ..core.proxy_manager import ProxyManager
 from ..core.sync.webdav_sync import SyncService
 from .theme import Card, MutedLabel, PageWidget, TextLabel
@@ -77,28 +64,12 @@ class SettingsPage(PageWidget):
         # 代理的所有权在 MainWindow，设置页只驱动它并展示状态。
         self._proxy_manager = proxy_manager
         self._sync_service = sync_service
-        self._updater = None
-        self._update_worker = None
-        self._download_worker = None
-        self._last_status = None
-        self._auto_checked = False
         self._busy_sync = False
         self._build_ui()
         self._sync_from_settings()
         self._proxy_manager.started.connect(self._on_proxy_started)
         self._proxy_manager.stopped.connect(self._on_proxy_stopped)
         self._proxy_manager.failed.connect(self._on_proxy_failed)
-        # 启动 6 秒后再查（先把首屏和翻译服务热起来），只查一次。
-        QTimer.singleShot(6000, self._auto_check_once)
-
-    def _on_update_auto_changed(self, checked: bool) -> None:
-        self._save("update_check_on_start", bool(checked))
-
-    def _auto_check_once(self) -> None:
-        if self._auto_checked:
-            return
-        self._auto_checked = True
-        self._auto_check_update()
 
     # --------------------------------------------------------------------- UI
     def _build_ui(self) -> None:
@@ -120,16 +91,15 @@ class SettingsPage(PageWidget):
         scroll.setWidget(content)
         outer.addWidget(scroll, 1)
 
+        # 外观放第一位：换主题/语言是最常用的「设置」动作，不该翻到最后才找到。
+        layout.addWidget(self._build_appearance_card())
         layout.addWidget(self._build_service_card())
         layout.addWidget(self._build_behaviour_card())
         layout.addWidget(self._build_core_card())
-        layout.addWidget(self._build_appearance_card())
         layout.addWidget(self._build_sync_card())
-        layout.addWidget(self._build_update_card())
         layout.addWidget(self._build_system_card())
         layout.addWidget(self._build_proxy_card())
         layout.addWidget(self._build_proxy_optimize_card())
-        layout.addWidget(self._build_about_card())
         layout.addStretch(1)
 
     def _card(self, title: str) -> tuple[Card, QVBoxLayout]:
@@ -322,7 +292,7 @@ class SettingsPage(PageWidget):
         return card
 
     def _build_sync_card(self) -> Card:
-        card, body = self._card("同步与更新")
+        card, body = self._card("跨设备同步")
         body.addWidget(
             MutedLabel(
                 "只同步术语、风格预设与偏好；译文缓存和批量任务留在本机，避免把绝对路径带到另一台电脑。",
@@ -375,58 +345,6 @@ class SettingsPage(PageWidget):
         actions.addWidget(self.sync_now_button)
         actions.addWidget(self.sync_state, 1)
         body.addLayout(actions)
-        return card
-
-    def _build_update_card(self) -> Card:
-        card, body = self._card("软件更新")
-        body.addWidget(
-            MutedLabel(
-                "读 GitHub Releases 判断新旧：后台下载并校验 SHA-256，"
-                "再由临时脚本替换、自动重启。",
-                size=11,
-            )
-        )
-
-        info = QHBoxLayout()
-        info.setSpacing(8)
-        info.addWidget(_title_label("当前版本"))
-        self.update_version_label = MutedLabel(VERSION, size=12)
-        info.addWidget(self.update_version_label)
-        info.addStretch(1)
-        self.update_page_button = PushButton("打开发布页")
-        self.update_page_button.setFixedHeight(34)
-        self.update_page_button.setToolTip("手动下载：GitHub 接口限流时也能自己拿包")
-        self.update_page_button.clicked.connect(self._open_releases_page)
-        info.addWidget(self.update_page_button)
-        self.update_check_button = PushButton("检查更新")
-        self.update_check_button.setFixedHeight(34)
-        self.update_check_button.clicked.connect(self._check_update)
-        info.addWidget(self.update_check_button)
-        body.addLayout(info)
-
-        auto = QHBoxLayout()
-        auto.setSpacing(8)
-        title = QVBoxLayout()
-        title.setSpacing(2)
-        title.addWidget(_title_label("启动时自动检查"))
-        title.addWidget(MutedLabel("启动 6 秒后在后台查一次，不打扰使用", size=11))
-        auto.addLayout(title)
-        auto.addStretch(1)
-        self.update_auto_switch = SwitchButton()
-        self.update_auto_switch.setToolTip("启动后自动检查一次新版本")
-        self.update_auto_switch.setOnText("")
-        self.update_auto_switch.setOffText("")
-        self.update_auto_switch.checkedChanged.connect(self._on_update_auto_changed)
-        auto.addWidget(self.update_auto_switch)
-        body.addLayout(auto)
-
-        self.update_state = MutedLabel("", size=11)
-        body.addWidget(self.update_state)
-        self.update_progress = ProgressBar()
-        self.update_progress.setRange(0, 100)
-        self.update_progress.setValue(0)
-        self.update_progress.setVisible(False)
-        body.addWidget(self.update_progress)
         return card
 
     def _build_system_card(self) -> Card:
@@ -788,46 +706,6 @@ class SettingsPage(PageWidget):
             )
         return card
 
-    def _build_about_card(self) -> Card:
-        card, body = self._card("关于")
-        body.addWidget(MutedLabel(f"{APP_PROJECT} {VERSION} · 本地运行的翻译客户端", size=12))
-        body.addWidget(MutedLabel(f"数据目录：{data_dir()}", size=11))
-
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        open_button = PushButton("打开数据目录")
-        open_button.clicked.connect(self._open_data_dir)
-        row.addWidget(open_button)
-        row.addWidget(HyperlinkButton(SERVICE_HOME, "服务主页"))
-        row.addStretch(1)
-        body.addLayout(row)
-
-        # 官方分发渠道：软件里必须留一个能核对来源的入口，否则改包伪冒无从辨认。
-        official_row = QHBoxLayout()
-        official_row.setSpacing(8)
-        self.github_button = PrimaryPushButton(FluentIcon.GITHUB, "官方 GitHub 仓库")
-        self.github_button.setToolTip(PROJECT_URL)
-        self.github_button.clicked.connect(self._open_project_page)
-        releases_button = PushButton("下载与发行版")
-        releases_button.clicked.connect(self._open_releases_page)
-        official_row.addWidget(self.github_button)
-        official_row.addWidget(releases_button)
-        official_row.addStretch(1)
-        body.addLayout(official_row)
-        body.addWidget(
-            MutedLabel(
-                f"仅此一个官方渠道：{PROJECT_URL}\n"
-                "本软件没有任何其他下载站点；遇到同名软件请核对本页地址与版本号，"
-                "改包版本常伴随后门或广告注入。",
-                size=11,
-            )
-        )
-
-        reset_button = PushButton("恢复默认设置")
-        reset_button.clicked.connect(self._reset_settings)
-        body.addWidget(reset_button, 0, Qt.AlignmentFlag.AlignLeft)
-        return card
-
     # -------------------------------------------------------------------- sync
     def _sync_from_settings(self) -> None:
         self.api_edit.setText(str(settings.get("api_base", API_BASE)))
@@ -866,7 +744,6 @@ class SettingsPage(PageWidget):
         self.fallback_model_edit.setText(str(settings.get("fallback_model", "") or ""))
         self.fallback_key_edit.setText(str(settings.get("fallback_api_key", "") or ""))
         self.mica_switch.setChecked(bool(settings.get("mica", True)))
-        self.update_auto_switch.setChecked(bool(settings.get("update_check_on_start", True)))
         self._select_data(self.language_combo, settings.get("i18n_lang", i18n.DEFAULT_LANG))
         self.sync_url_edit.setText(str(settings.get("sync_url", "") or ""))
         self.sync_user_edit.setText(str(settings.get("sync_user", "") or ""))
@@ -1015,202 +892,6 @@ class SettingsPage(PageWidget):
             parent=self,
         )
 
-    def _toast(self, kind, title: str, content: str) -> None:
-        """统一的小提示：不抢焦点、几秒后自动消失。"""
-        kind(
-            title=title,
-            content=content,
-            duration=4000,
-            position=InfoBarPosition.TOP_RIGHT,
-            parent=self,
-        )
-
-    def _check_update(self, force: bool = True) -> None:
-        from ..ui.update_worker import UpdateCheckWorker  # 延迟导入：只有点按钮才需要
-
-        if self._update_worker is not None and self._update_worker.isRunning():
-            return
-        self.update_state.setText("正在检查…")
-        self.update_check_button.setEnabled(False)
-        worker = UpdateCheckWorker(
-            channel=str(settings.get("update_channel", "stable") or "stable"),
-            force=force,
-        )
-        worker.checked.connect(self._on_update_checked)
-        worker.failed.connect(self._on_update_failed)
-        worker.finished.connect(self._on_update_check_finished)
-        self._update_worker = worker
-        worker.start()
-
-    def _on_update_check_finished(self) -> None:
-        worker = self._update_worker
-        self._update_worker = None
-        if worker is not None:
-            worker.deleteLater()
-        self.update_check_button.setEnabled(True)
-
-    def _on_update_checked(self, status) -> None:
-        self.update_state.setText(status.message)
-        self._last_status = status
-        if not status.ok:
-            self._toast(InfoBar.error, "检查失败", status.message)
-            return
-        release = getattr(status, "release", None)
-        if status.available and release is not None:
-            self.update_state.setToolTip(str(getattr(release, "notes", ""))[:800])
-            self._toast(InfoBar.success, "发现新版本", status.message)
-            self._offer_update(release)
-            return
-        self._toast(InfoBar.success, "已是最新", status.message)
-
-    def _on_update_failed(self, message: str) -> None:
-        self.update_state.setText(message + "（可点「打开发布页」手动下载）")
-        self._toast(InfoBar.error, "检查更新失败", message)
-
-    def _offer_update(self, release) -> None:
-        """发现新版本 → 问一次，愿意就后台下载。"""
-        from ..ui.update_worker import install_kind, pick_asset
-        from qfluentwidgets import MessageBox
-
-        kind = install_kind()
-        asset = pick_asset(release, kind)
-        if kind == "source":
-            box = MessageBox(
-                "发现新版本 {0}".format(release.version),
-                "{0}\n\n源码运行模式不能自我替换，请到发布页下载新版。".format(
-                    str(getattr(release, "notes", "") or "")[:600]
-                ),
-                self,
-            )
-            box.yesButton.setText("去发布页")
-            box.cancelButton.setText("知道了")
-            if box.exec():
-                self._open_releases_page()
-            return
-        if asset is None:
-            self._toast(InfoBar.warning, "缺少安装包", "这个版本没有可下载的 zip / exe。")
-            return
-
-        size = asset.size / 1048576 if getattr(asset, "size", 0) else 0
-        box = MessageBox(
-            "发现新版本 {0}".format(release.version),
-            "{0}\n\n当前版本 {1} → 新版本 {2}\n下载 {3}（{4:.1f} MB），"
-            "下载完成后会询问是否立即重启安装。".format(
-                str(getattr(release, "notes", "") or "")[:600],
-                VERSION,
-                release.version,
-                asset.name,
-                size,
-            ),
-            self,
-        )
-        box.yesButton.setText("立即下载并更新")
-        box.cancelButton.setText("稍后")
-        if not box.exec():
-            return
-        self._start_update_download(release, asset)
-
-    def _start_update_download(self, release, asset) -> None:
-        from ..ui.update_worker import UpdateDownloadWorker
-
-        if self._download_worker is not None and self._download_worker.isRunning():
-            return
-        self.update_progress.setVisible(True)
-        self.update_progress.setValue(0)
-        self.update_check_button.setEnabled(False)
-        self.update_state.setText("正在下载 {0}…".format(asset.name))
-        worker = UpdateDownloadWorker(release, asset=asset)
-        worker.progressed.connect(self._on_update_progress)
-        worker.ready.connect(self._on_update_ready)
-        worker.failed.connect(self._on_update_download_failed)
-        worker.finished.connect(self._on_update_download_finished)
-        self._download_worker = worker
-        worker.start()
-
-    def _on_update_progress(self, done: int, total: int) -> None:
-        if total > 0:
-            self.update_progress.setValue(int(done * 100 / total))
-            self.update_state.setText(
-                "正在下载… {0:.1f} / {1:.1f} MB".format(done / 1048576, total / 1048576)
-            )
-        else:
-            self.update_state.setText("正在下载… {0:.1f} MB".format(done / 1048576))
-
-    def _on_update_download_finished(self) -> None:
-        worker = self._download_worker
-        self._download_worker = None
-        if worker is not None:
-            worker.deleteLater()
-        self.update_check_button.setEnabled(True)
-
-    def _on_update_download_failed(self, message: str) -> None:
-        self.update_progress.setVisible(False)
-        self.update_state.setText(message)
-        self._toast(InfoBar.error, "下载更新失败", message)
-
-    def _on_update_ready(self, path, release) -> None:
-        from qfluentwidgets import MessageBox
-
-        self.update_progress.setValue(100)
-        self.update_state.setText("更新包已就绪：{0}".format(Path(path).name))
-        box = MessageBox(
-            "更新已下载",
-            "{0} 已下载并校验通过。\n\n立即重启完成安装？"
-            "（会关闭当前窗口，替换文件后自动重新打开）".format(release.version),
-            self,
-        )
-        box.yesButton.setText("立即重启安装")
-        box.cancelButton.setText("稍后")
-        if box.exec():
-            self._apply_update(path)
-        else:
-            self._toast(
-                InfoBar.info,
-                "稍后安装",
-                "更新包已保存，下次可以再点「检查更新」安装。",
-            )
-
-    def _apply_update(self, path) -> None:
-        from PyQt6.QtWidgets import QApplication
-
-        from ..ui.update_worker import build_apply_script, install_kind
-        from ..core.updater import Updater
-
-        # 源码运行时 sys.executable 是 python.exe，真按下去会把解释器目录当程序目录替换。
-        if install_kind() == "source":
-            self.update_state.setText("源码模式不自动替换：请从发布页下载新版，或直接 git pull。")
-            self._toast(
-                InfoBar.warning,
-                "源码模式不自动替换",
-                "请到发布页下载新版，或直接 git pull。",
-            )
-            return
-
-        try:
-            script = build_apply_script(Path(path))
-            Updater.launch_script(script)
-        except Exception as exc:  # noqa: BLE001
-            self._toast(InfoBar.error, "无法启动更新脚本", str(exc))
-            return
-
-        # 先把托盘、代理、扩展收掉，再退出；批处理会等本进程消失才开始覆盖。
-        window = self.window()
-        shutdown = getattr(window, "_shutdown", None)
-        if callable(shutdown):
-            try:
-                shutdown()
-            except Exception:  # noqa: BLE001
-                pass
-        QApplication.instance().quit()
-
-    def _auto_check_update(self) -> None:
-        if not bool(settings.get("update_check_on_start", True)):
-            return
-        if not getattr(sys, "frozen", False):
-            return
-        # 启动时不强制刷新：15 分钟内查过就直接用缓存，免得每次都去撞 GitHub 的限流
-        self._check_update(force=False)
-
     def _on_port_changed(self, value: int) -> None:
         self._save("proxy_port", int(value))
         if self._proxy_manager.running:
@@ -1351,36 +1032,9 @@ class SettingsPage(PageWidget):
             parent=self,
         )
 
-    def _open_project_page(self) -> None:
-        self._open_url(PROJECT_URL, "无法打开浏览器")
-
-    def _open_releases_page(self) -> None:
-        self._open_url(PROJECT_RELEASES_URL, "无法打开浏览器")
-
-    def _open_url(self, url: str, error_title: str) -> None:
-        if not QDesktopServices.openUrl(QUrl(url)):
-            InfoBar.error(
-                title=error_title,
-                content=f"请手动访问：{url}",
-                duration=5000,
-                position=InfoBarPosition.TOP_RIGHT,
-                parent=self,
-            )
-
-    def _open_data_dir(self) -> None:
-        path = Path(data_dir())
-        try:
-            os.startfile(str(path))  # type: ignore[attr-defined]
-        except Exception as exc:
-            InfoBar.error(
-                title="无法打开目录",
-                content=f"{path}（{exc}）",
-                duration=4000,
-                position=InfoBarPosition.TOP_RIGHT,
-                parent=self,
-            )
-
-    def _reset_settings(self) -> None:
+    # ------------------------------------------------------------------ reset
+    def reset_settings(self) -> None:
+        """恢复默认设置（按钮在「关于」页，逻辑留在设置页统一收尾）。"""
         from ..core.config import DEFAULTS
 
         for key, value in DEFAULTS.items():
@@ -1401,7 +1055,6 @@ class SettingsPage(PageWidget):
             parent=self,
         )
 
-    # ------------------------------------------------------------------ cleanup
     def shutdown(self) -> None:
         # 代理由 MainWindow 持有并在退出时统一停止，这里只重置展示状态。
         self.proxy_url_edit.clear()

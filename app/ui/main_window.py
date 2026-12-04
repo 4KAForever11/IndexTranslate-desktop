@@ -8,7 +8,16 @@ from pathlib import Path
 from PyQt6.QtCore import QByteArray, QSysInfo, Qt, QTimer, QUrl
 from PyQt6.QtGui import QDesktopServices, QIcon, QKeySequence, QShortcut
 from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QWidget
-from qfluentwidgets import FluentIcon, FluentWindow, NavigationItemPosition, qconfig, setThemeColor
+from qfluentwidgets import (
+    FluentIcon,
+    FluentWindow,
+    NavigationItemPosition,
+    NavigationPushButton,
+    Theme,
+    qconfig,
+    setTheme,
+    setThemeColor,
+)
 
 from ..core import i18n, settings
 from ..core.autostart import AutostartError, is_enabled as autostart_enabled
@@ -37,6 +46,7 @@ from ..system.hotkeys import HotkeyError, HotkeyManager
 from ..system.ocr_bridge import OCR_ID, OcrTask
 from ..system.single_instance import SingleInstance
 from ..workers.translation_worker import TranslationRequest, TranslationWorker
+from .about_page import AboutPage
 from .batch_page import BatchPage
 from .capture_overlay import CaptureOverlay
 from .extensions_page import ExtensionsPage
@@ -46,7 +56,7 @@ from .live_subtitle_bar import ASR_ID, LiveSubtitleController, SubtitleBar
 from .overlay_renderer import TranslationOverlay, segment_patches
 from .popup_window import TranslatePopup
 from .settings_page import SettingsPage
-from .theme import ACCENT, refresh_theme
+from .theme import ACCENT, is_dark, refresh_theme, toggle_target
 from .tray import TrayIcon, app_icon
 from .translate_page import TranslatePage
 from .widgets import IMAGE_SUFFIXES
@@ -102,6 +112,7 @@ class MainWindow(FluentWindow):
         self.batch_page = BatchPage(self)
         self.extensions_page = ExtensionsPage(self.extensions, self)
         self.settings_page = SettingsPage(self.proxy_manager, self.sync_service, self)
+        self.about_page = AboutPage(self)
 
         self.translate_page.setObjectName("translateView")
         self.history_page.setObjectName("historyView")
@@ -109,6 +120,7 @@ class MainWindow(FluentWindow):
         self.batch_page.setObjectName("batchView")
         self.extensions_page.setObjectName("extensionsView")
         self.settings_page.setObjectName("settingsView")
+        self.about_page.setObjectName("aboutView")
 
         self.addSubInterface(self.translate_page, FluentIcon.LANGUAGE, tr("nav.translate"))
         self.addSubInterface(self.history_page, FluentIcon.HISTORY, tr("nav.history"))
@@ -125,6 +137,23 @@ class MainWindow(FluentWindow):
             tr("nav.settings"),
             position=NavigationItemPosition.BOTTOM,
         )
+        # 关于紧跟在设置下面：版本、官方渠道、检查更新都在那一页。
+        self.addSubInterface(
+            self.about_page,
+            FluentIcon.INFO,
+            tr("nav.about"),
+            position=NavigationItemPosition.BOTTOM,
+        )
+        # 左下角的深浅色切换：点了立刻换主题，不用进设置里翻「外观」。
+        self.theme_toggle = NavigationPushButton(FluentIcon.BRIGHTNESS, "", False)
+        self.navigationInterface.addWidget(
+            "themeToggle",
+            self.theme_toggle,
+            self._toggle_theme,
+            position=NavigationItemPosition.BOTTOM,
+            tooltip="切换深色 / 浅色",
+        )
+        self._sync_theme_toggle()
 
         self.tray: TrayIcon | None = None
         self._overlay: CaptureOverlay | None = None
@@ -647,12 +676,15 @@ class MainWindow(FluentWindow):
         self.settings_page.micaChanged.connect(self._apply_mica)
         self.settings_page.languageChanged.connect(self._on_language_changed)
         self.settings_page.themeChanged.connect(lambda _: self._reapply_theme())
+        self.about_page.resetRequested.connect(self._reset_all_settings)
         for name in ("themeChanged", "themeChangedFinished"):
             signal = getattr(qconfig, name, None)
             if signal is None:
                 continue
             try:
                 signal.connect(lambda *_: self._reapply_theme())
+                # 主题也可能是外部改的（设置页组合框、跟随系统变深），按钮文字要跟上。
+                signal.connect(lambda *_: self._sync_theme_toggle())
             except Exception:
                 pass
 
@@ -677,6 +709,33 @@ class MainWindow(FluentWindow):
     def _reapply_theme(self) -> None:
         refresh_theme()
         self.translate_page.apply_theme()
+
+    # ---------------------------------------------------------- theme toggle
+    def _sync_theme_toggle(self) -> None:
+        """按钮文字写「点了会变成什么」，一眼就知道下一次点击的结果。"""
+        dark = is_dark()
+        self.theme_toggle.setText("浅色模式" if dark else "深色模式")
+        current = str(settings.get("theme", "auto") or "auto")
+        label = {"auto": "跟随系统", "light": "浅色", "dark": "深色"}.get(current, "跟随系统")
+        self.theme_toggle.setToolTip(f"当前：{label} · 点一下切到{'浅色' if dark else '深色'}")
+
+    def _toggle_theme(self) -> None:
+        # 从「跟随系统」按下时也走显式值：切换按钮的语义是「我现在就要另一种」。
+        target = toggle_target(is_dark())
+        settings.set("theme", target)
+        settings.save()
+        setTheme(Theme.LIGHT if target == "light" else Theme.DARK, save=True)
+        # 设置页的组合框要跟着变，否则两处显示会打架。
+        self.settings_page.reload()
+        self._sync_theme_toggle()
+        self._reapply_theme()
+
+    def _reset_all_settings(self) -> None:
+        """「关于」页的恢复默认：设置页负责重置与广播，这里补上其余页面的刷新。"""
+        self.settings_page.reset_settings()
+        self.about_page.reload()
+        self._reapply_theme()
+        self._sync_theme_toggle()
 
     # ------------------------------------------------------------ navigation
     def showEvent(self, event) -> None:  # noqa: N802
@@ -707,6 +766,8 @@ class MainWindow(FluentWindow):
             ("Ctrl+4", lambda: self.switchTo(self.batch_page)),
             ("Ctrl+5", lambda: self.switchTo(self.extensions_page)),
             ("Ctrl+6", lambda: self.switchTo(self.settings_page)),
+            ("Ctrl+7", lambda: self.switchTo(self.about_page)),
+            ("Ctrl+Shift+D", self._toggle_theme),
         ]
         for sequence, handler in bindings:
             shortcut = QShortcut(QKeySequence(sequence), self)
@@ -794,6 +855,7 @@ class MainWindow(FluentWindow):
         except Exception:
             pass
         self.batch_page.shutdown()
+        self.about_page.shutdown()
         self.settings_page.shutdown()
         self.hotkeys.unregister_all()
         self.popup.dismiss()
