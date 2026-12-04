@@ -1,22 +1,22 @@
 {
   "app": "IndexTranslate-desktop",
-  "version": "2.5.0",
-  "tag": "v2.5.0",
-  "name": "v2.5.0",
-  "page_url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/tag/v2.5.0",
-  "notes": "## 2.5.0 — 更新源可选，GitHub + Gitee 双渠道\n\n### 新增\n\n- **更新源可选**（「关于」页 → 软件更新 → 更新源）\n\n  | 选项 | 实际尝试顺序 |\n  | --- | --- |\n  | 自动（默认） | 本地缓存 → GitHub 接口 → GitHub 静态清单 → Gitee 接口 → Gitee 清单 |\n  | 仅 GitHub | 本地缓存 → GitHub 接口 → GitHub 静态清单 |\n  | 仅 Gitee 镜像 | 本地缓存 → Gitee 接口 → Gitee 清单（完全不碰 `api.github.com`） |\n\n  国内网络打不开 GitHub、或提示「更新检查被限流（HTTP 403）」时，切到「仅 Gitee 镜像」即可。\n  查到结果后状态行会写明**实际命中的来源**（如「来源：Gitee 接口」），不用猜。\n  换更新源后旧缓存自动失效，不会拿上一个源的答案糊弄你。\n\n- **Gitee 镜像入口**：「关于」页新增 **Gitee 镜像** 按钮；「打开发布页」会跟着当前更新源走。\n\n### 变更\n\n- 官方渠道口径改为 **GitHub 为主渠道、Gitee 同步镜像**，「关于」页与 README 的防伪说明同步更新。\n- Gitee 发行版**不含 PDF 双语扩展**（单文件 136 MB，超过 Gitee 单附件 100 MB 上限）：\n  需要它请用「扩展中心 → 在线目录」（自动下载 + SHA-256 校验），或到 GitHub 发行版下载。\n- Gitee 的附件接口不返回 SHA-256，校验值由仓库里的 `updates/latest-gitee.json` 补齐\n  （内容与 GitHub 的 `updates/latest.json` 一致），下载后照样逐字节校验。\n\n### 升级\n\n直接覆盖安装目录即可（右上角关闭按钮退出后解压替换），或等「关于 → 软件更新」提示新版本后一键更新。\n从 2.4.0 升到 2.5.0 会正常收到提示。\n\n### 校验\n\n每个包的 SHA-256 见下表附件说明；也可以下载后自行 `certutil -hashfile <文件> SHA256` 对照。",
+  "version": "2.5.1",
+  "tag": "v2.5.1",
+  "name": "v2.5.1",
+  "page_url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/tag/v2.5.1",
+  "notes": "## 2.5.1 — 修掉更新后重启的两个坑\n\n2.5.0 的自动更新能查、能下、能装上，但**装完重启那一步**有两个真问题：控制台闪一句\n「找不到批处理文件」，而且在中文路径下替换会静默失败——一旦失败，下个版本就再也更不动了。\n这一版把替换脚本整个换掉。\n\n### 修复\n\n- **「找不到批处理文件」**：更新脚本以前是 `.bat`。cmd 是**边读边执行**批处理的，脚本删掉自己之后\n  就读不到下一行，于是控制台里留下一句报错。现在换成 `.ps1`，自删放在 `finally` 里，不再有这条报错，\n  也**不再弹黑框**（脚本以 `CREATE_NO_WINDOW | DETACHED_PROCESS` 启动）。\n- **中文路径下替换失败**：批处理按**控制台代码页**解释字节。中文用户名 / 中文安装路径在 UTF-8 控制台\n  （PowerShell 7、Windows Terminal 默认）里会被读花，`Expand-Archive` 找不到路径、替换失败且没有任何提示。\n  `.ps1` 用 **UTF-8 BOM** 写盘，路径里是什么字符都不影响。\n- **重启带上工作目录**：`Start-Process -WorkingDirectory`，绿色版从别的目录启动时也能找到自己的资源。\n- **失败不再无声**：解压、复制、替换、重启每一步都写日志\n  `%TEMP%\\IndexTranslate-update.log`；`robocopy` 退出码 ≥ 8、替换异常、重启异常都会记下来。\n  替换失败也照样把程序拉起来，不会出现「更新完打不开」。\n- 单文件版替换加了 20 次 × 300 ms 的重试（杀毒软件偶尔会多按住 exe 一两秒）。\n\n### 升级\n\n**2.5.0 的更新器正是被修掉的那个**，所以这一版请手动下载覆盖一次；2.5.1 之后又能正常自动更新了。\n\n### 校验\n\n`certutil -hashfile <文件> SHA256` 对照下方清单，完整值在仓库 `updates/latest.json`。",
   "assets": [
     {
-      "name": "IndexTranslate-desktop-2.5.0-win64.zip",
-      "size": 62650688,
-      "sha256": "ab2168a497ca8f02d6d2a3e994242057e57dd7abfc2f73677e3106f90d5f169e",
-      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.5.0/IndexTranslate-desktop-2.5.0-win64.zip"
+      "name": "IndexTranslate-desktop-2.5.1-win64.zip",
+      "size": 62653405,
+      "sha256": "28fe72796822c27ca852951b65a27db4f1f9c12465d43e4c0add2a666350afbe",
+      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.5.1/IndexTranslate-desktop-2.5.1-win64.zip"
     },
     {
-      "name": "IndexTranslate-desktop-2.5.0-win64-onefile.exe",
-      "size": 62556743,
-      "sha256": "bac45b668a86a57ee372a35d5a734ee23f0ab4b3ddf0295388517720c1e33532",
-      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.5.0/IndexTranslate-desktop-2.5.0-win64-onefile.exe"
+      "name": "IndexTranslate-desktop-2.5.1-win64-onefile.exe",
+      "size": 62559511,
+      "sha256": "e6f732eb0f73ce6f89c880da636fe9b80d467902fe2c6064da8b1acdd950d60f",
+      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.5.1/IndexTranslate-desktop-2.5.1-win64-onefile.exe"
     }
   ]
 }

@@ -1,8 +1,8 @@
-"""自动更新：查 GitHub Releases、下载校验、生成「退出后替换」的批处理。
+"""自动更新：查发行版（GitHub / Gitee）、下载校验、生成「退出后替换」的批处理。
 
 为什么不自己覆盖文件：Windows 上正在运行的 exe 是被锁定的，任何进程都无法替换它。
-所以这里只**生成一个等待脚本**，等主程序退出后由 shell 完成解压、替换、重启。
-脚本内容为纯 ASCII（``chcp 65001`` 之后再回切），避免中文路径在 cmd 里乱码。
+所以这里只**生成一个等待脚本**，等主程序退出后由 cmd 完成解压、替换、重启。
+脚本用系统代码页（中文系统是 936）写盘，中文安装路径才不会在 cmd 里乱码。
 """
 from __future__ import annotations
 
@@ -552,81 +552,150 @@ class Updater:
         pid: int | None = None,
         script_dir: Path | str | None = None,
     ) -> Path:
-        """生成「等进程退出 → 解压替换 → 重启」的批处理。"""
+        """生成「等进程退出 → 解压替换 → 重启」的 PowerShell 脚本。
+
+        为什么不用 .bat：批处理是**按控制台代码页**解释字节的。中文用户名/中文安装路径
+        在 chcp 65001 的控制台里（PowerShell 7、Windows Terminal 默认就这样）会被读成
+        乱码，于是 Expand-Archive 找不到路径、替换失败。.ps1 用 UTF-8 BOM 写盘，
+        路径里是什么字符都不影响；顺带也没有了「cmd 边读边执行、删自己就找不到批处理」
+        那一类毛病（2.5.0 用户看到的黑框报错就是它）。
+        """
         downloaded = Path(downloaded)
         app_dir = Path(app_dir)
         pid = int(pid or os.getpid())
         script_dir = Path(script_dir) if script_dir else downloaded.parent
         script_dir.mkdir(parents=True, exist_ok=True)
-        script = script_dir / "apply-update.bat"
+        script = script_dir / "apply-update.ps1"
 
         if downloaded.suffix.lower() == ".exe":
-            body = _bat_replace_exe(downloaded, app_dir / exe_name, app_dir / exe_name, pid)
+            body = _ps_replace_exe(downloaded, app_dir / exe_name, pid)
         else:
-            body = _bat_replace_folder(downloaded, app_dir, exe_name, pid)
+            body = _ps_replace_folder(downloaded, app_dir, exe_name, pid)
 
-        script.write_text(body, encoding=_bat_encoding(), errors="replace")
+        # PowerShell 5.1 只认带 BOM 的 UTF-8，没 BOM 会按系统代码页读，中文路径就成了问号。
+        script.write_text(body, encoding="utf-8-sig", errors="replace")
         return script
 
     @staticmethod
     def launch_script(script: Path) -> None:
+        """无窗口地跑更新脚本，父进程随后退出也不影响它。"""
+        script = Path(script)
+        if script.suffix.lower() == ".bat":
+            argv = ["cmd", "/c", str(script)]
+        else:
+            argv = [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                str(script),
+            ]
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
         subprocess.Popen(
-            ["cmd", "/c", "start", "", str(script)],
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            argv,
+            cwd=str(script.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=flags,
         )
 
 
-def _bat_encoding() -> str:
-    """cmd 按控制台代码页读 .bat；中文系统上 MBSC(=936) 才能让中文路径正常。"""
-    try:
-        "中文".encode("mbcs")
-    except (LookupError, UnicodeEncodeError):  # 非 Windows / 编码不可用
-        return "ascii"
-    return "mbcs"
+def _ps_quote(path: Path | str) -> str:
+    """PowerShell 单引号字符串里只要把单引号翻倍。"""
+    return str(path).replace("'", "''")
 
 
-def _bat_wait_pid(pid: int) -> str:
+def _ps_head(kind: str, pid: int) -> str:
     return (
-        ":wait\r\n"
-        f'tasklist /FI "PID eq {pid}" | find "{pid}" >nul\r\n'
-        "if errorlevel 1 goto proceed\r\n"
-        "timeout /t 1 /nobreak >nul\r\n"
-        "goto wait\r\n"
-        ":proceed\r\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        "$log = Join-Path $env:TEMP 'IndexTranslate-update.log'\n"
+        "function Write-Log([string]$message) {\n"
+        "    $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $message\n"
+        "    Add-Content -LiteralPath $log -Value $line -Encoding UTF8\n"
+        "}\n"
+        "function Invoke-WithRetry([scriptblock]$action) {\n"
+        "    for ($i = 0; $i -lt 20; $i++) {\n"
+        "        try { & $action; return } catch { Start-Sleep -Milliseconds 300 }\n"
+        "    }\n"
+        "    & $action\n"
+        "}\n"
+        f"Write-Log '{kind} update start'\n"
+        # $pid 是 PowerShell 的保留自动变量，不能拿来存我们的目标进程号
+        f"$waitPid = {pid}\n"
+        "try {\n"
+        "    while (Get-Process -Id $waitPid -ErrorAction SilentlyContinue) {\n"
+        "        Start-Sleep -Milliseconds 300\n"
+        "    }\n"
     )
 
 
-def _bat_replace_folder(archive: Path, app_dir: Path, exe_name: str, pid: int) -> str:
-    temp = archive.parent / "update-unpack"
+def _ps_tail(app_dir: Path, exe_name: str) -> str:
+    exe = app_dir / exe_name
     return (
-        "@echo off\r\n"
-        "setlocal\r\n"
-        + _bat_wait_pid(pid)
-        + f'set "ARCHIVE={archive}"\r\n'
-        f'set "TARGET={app_dir}"\r\n'
-        f'set "UNPACK={temp}"\r\n'
-        'if exist "%UNPACK%" rd /s /q "%UNPACK%"\r\n'
-        'powershell -NoProfile -ExecutionPolicy Bypass -Command '
-        '"Expand-Archive -LiteralPath \'%ARCHIVE%\' -DestinationPath \'%UNPACK%\' -Force"\r\n'
-        'for /d %%D in ("%UNPACK%\\*") do set "SRC=%%D"\r\n'
-        'if not defined SRC set "SRC=%UNPACK%"\r\n'
-        'robocopy "%SRC%" "%TARGET%" /E /NFL /NDL /NJH /NJS /R:3 /W:2 >nul\r\n'
-        f'start "" "{app_dir / exe_name}"\r\n'
-        'rd /s /q "%UNPACK%" 2>nul\r\n'
-        'del "%~f0" >nul 2>&1\r\n'
-        "endlocal\r\n"
+        "} catch {\n"
+        "    Write-Log ('FAILED: ' + $_.Exception.Message)\n"
+        "} finally {\n"
+        f"    Start-Sleep -Milliseconds 500\n"
+        f"    $exe = '{_ps_quote(exe)}'\n"
+        "    try {\n"
+        f"        if (Test-Path -LiteralPath $exe) {{\n"
+        f"            Start-Process -FilePath $exe -WorkingDirectory '{_ps_quote(app_dir)}'\n"
+        "            Write-Log 'relaunched'\n"
+        "        } else {\n"
+        "            Write-Log 'executable missing after update, cannot relaunch'\n"
+        "        }\n"
+        "    } catch {\n"
+        "        Write-Log ('relaunch FAILED: ' + $_.Exception.Message)\n"
+        "    }\n"
+        # 重启失败也必须把脚本删掉，否则下次更新会在同目录留下旧脚本
+        "    Start-Sleep -Milliseconds 1500\n"
+        "    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n"
+        "}\n"
     )
 
 
-def _bat_replace_exe(downloaded: Path, target: Path, start: Path, pid: int) -> str:
-    temp = downloaded.with_suffix(".new")
+def _ps_replace_folder(archive: Path, app_dir: Path, exe_name: str, pid: int) -> str:
+    unpack = archive.parent / "update-unpack"
     return (
-        "@echo off\r\n"
-        "setlocal\r\n"
-        + _bat_wait_pid(pid)
-        + f'copy /y "{downloaded}" "{temp}" >nul\r\n'
-        f'move /y "{temp}" "{target}" >nul\r\n'
-        f'start "" "{start}"\r\n'
-        'del "%~f0" >nul 2>&1\r\n'
-        "endlocal\r\n"
+        _ps_head("folder", pid)
+        + f"    $archive = '{_ps_quote(archive)}'\n"
+        f"    $target = '{_ps_quote(app_dir)}'\n"
+        f"    $unpack = '{_ps_quote(unpack)}'\n"
+        "    if (Test-Path -LiteralPath $unpack) {\n"
+        "        Remove-Item -LiteralPath $unpack -Recurse -Force -ErrorAction SilentlyContinue\n"
+        "    }\n"
+        "    Expand-Archive -LiteralPath $archive -DestinationPath $unpack -Force\n"
+        "    $src = $unpack\n"
+        "    $inner = Get-ChildItem -LiteralPath $unpack -Directory | Select-Object -First 1\n"
+        "    if ($inner) { $src = $inner.FullName }\n"
+        "    robocopy $src $target /E /NFL /NDL /NJH /NJS /R:3 /W:2 | Out-Null\n"
+        "    if ($LASTEXITCODE -ge 8) { throw \"robocopy 失败，退出码 $LASTEXITCODE\" }\n"
+        "    Write-Log 'files copied'\n"
+        "    Remove-Item -LiteralPath $unpack -Recurse -Force -ErrorAction SilentlyContinue\n"
+        "    Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue\n"
+        "    Write-Log 'folder update ok'\n"
+        + _ps_tail(app_dir, exe_name)
+    )
+
+
+def _ps_replace_exe(downloaded: Path, target: Path, pid: int) -> str:
+    stage = downloaded.with_suffix(".new")
+    app_dir = target.parent
+    return (
+        _ps_head("onefile", pid)
+        + f"    $download = '{_ps_quote(downloaded)}'\n"
+        f"    $target = '{_ps_quote(target)}'\n"
+        f"    $stage = '{_ps_quote(stage)}'\n"
+        "    Copy-Item -LiteralPath $download -Destination $stage -Force\n"
+        "    Invoke-WithRetry { Move-Item -LiteralPath $stage -Destination $target -Force }\n"
+        "    Write-Log 'executable replaced'\n"
+        "    Remove-Item -LiteralPath $download -Force -ErrorAction SilentlyContinue\n"
+        "    Write-Log 'onefile update ok'\n"
+        + _ps_tail(app_dir, target.name)
     )

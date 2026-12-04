@@ -459,11 +459,31 @@ class UpdaterTests(unittest.TestCase):
                 exe_name="IndexTranslate-desktop.exe",
                 pid=4321,
             )
-            text = script.read_text(encoding="mbcs" if _mbcs_ok() else "utf-8", errors="replace")
-            self.assertIn("tasklist", text)
+            self.assertEqual(script.suffix, ".ps1")
+            text = script.read_text(encoding="utf-8-sig", errors="replace")
+            self.assertIn("Get-Process -Id $waitPid", text)
             self.assertIn("4321", text)
             self.assertIn("robocopy", text)
+            self.assertIn("Expand-Archive", text)
             self.assertIn("IndexTranslate-desktop.exe", text)
+            # $pid 是 PowerShell 保留变量，占用它会把等待逻辑写坏
+            self.assertNotIn("$pid =", text)
+
+    def test_update_script_keeps_non_ascii_paths_intact(self) -> None:
+        """中文路径必须原样写进 UTF-8 BOM 的 .ps1，不能被代码页吃掉。"""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            folder = Path(tmp) / "用户 目录"
+            folder.mkdir()
+            archive = folder / "更新包.zip"
+            archive.write_bytes(b"PK\x03\x04")
+            script = Updater().write_update_script(
+                archive, app_dir=folder / "程序", exe_name="程序.exe", pid=99
+            )
+            raw = script.read_bytes()
+            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), "UTF-8 BOM 缺失")
+            text = raw.decode("utf-8-sig")
+            self.assertIn("更新包.zip", text)
+            self.assertIn("程序.exe", text)
 
 
 def _mbcs_ok() -> bool:
