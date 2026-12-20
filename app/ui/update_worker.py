@@ -14,7 +14,7 @@ from typing import Any
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from ..core.config import data_dir
+from ..core.config import data_dir, settings
 from ..core.updater import Asset, ReleaseInfo, UpdateError, UpdateStatus, Updater
 
 
@@ -27,6 +27,9 @@ def install_kind() -> str:
     if not getattr(sys, "frozen", False):
         return "source"
     exe = Path(sys.executable)
+    bundle = getattr(sys, "_MEIPASS", None)
+    if bundle:
+        return "folder" if Path(bundle).resolve() == (exe.parent / "_internal").resolve() else "onefile"
     if (exe.parent / "_internal").is_dir():
         return "folder"
     return "onefile"
@@ -35,9 +38,9 @@ def install_kind() -> str:
 def pick_asset(release: ReleaseInfo, kind: str | None = None) -> Asset | None:
     kind = kind or install_kind()
     if kind == "onefile":
-        return release.onefile_asset() or release.folder_asset()
+        return release.onefile_asset()
     if kind == "folder":
-        return release.folder_asset() or release.onefile_asset()
+        return release.folder_asset()
     return release.folder_asset() or release.onefile_asset()
 
 
@@ -88,6 +91,7 @@ class UpdateDownloadWorker(QThread):
     def __init__(self, release: ReleaseInfo, *, asset: Asset | None = None, parent: Any = None) -> None:
         super().__init__(parent)
         self._release = release
+        self._source = str(settings.get("update_source", "auto"))
         self._asset = asset or pick_asset(release)
         self._cancelled = False
 
@@ -103,7 +107,7 @@ class UpdateDownloadWorker(QThread):
             self.progressed.emit(int(done), int(total))
 
         try:
-            path = Updater().download(
+            path = Updater(source=self._source).download(
                 self._asset, updates_dir(), progress=progress, cancel=self._cancelled_flag()
             )
         except UpdateError as exc:
@@ -125,14 +129,18 @@ class UpdateDownloadWorker(QThread):
         return _Cancel()
 
 
-def build_apply_script(downloaded: Path) -> Path:
+def build_apply_script(downloaded: Path, expected_version: str = "") -> Path:
     """生成「等本次进程退出 → 覆盖 → 重新启动」的批处理。"""
     exe = Path(sys.executable)
+    kind = install_kind()
+    if kind == "source" or downloaded.suffix.lower() != (".exe" if kind == "onefile" else ".zip"):
+        raise UpdateError(tr("update.noPackage"))
     updater = Updater()
     return updater.write_update_script(
         Path(downloaded),
         app_dir=exe.parent,
         exe_name=exe.name,
+        expected_version=expected_version,
     )
 
 

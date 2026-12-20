@@ -13,6 +13,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,10 +33,12 @@ CHECK_TIMEOUT = 25.0
 
 # 更新源：auto = GitHub 优先、失败退 Gitee；github / gitee = 只用那一个。
 # 有人能连 GitHub 不能连 Gitee，也有人正好相反，所以让用户自己选一个靠得住的。
-SOURCES = ("auto", "github", "gitee")
+GITHUB_ACCELERATOR = "https://gh-proxy.gdpicp.top/"
+SOURCES = ("auto", "github_proxy", "github", "gitee")
 SOURCE_LABELS = {
     "auto": "自动（GitHub 优先，失败退 Gitee）",
-    "github": "仅 GitHub",
+    "github_proxy": "GitHub 国内加速",
+    "github": "GitHub 直连",
     "gitee": "仅 Gitee 镜像",
 }
 
@@ -177,7 +180,7 @@ class ReleaseInfo:
             if asset.is_zip and "win64" in asset.name.lower():
                 return asset
         for asset in self.assets:
-            if asset.is_zip:
+            if asset.is_zip and not asset.name.lower().startswith("ext-"):
                 return asset
         return None
 
@@ -380,7 +383,7 @@ class Updater:
 
     def _attempts(self) -> list[tuple[str, str, Callable[[], "ReleaseInfo | None"]]]:
         """按当前更新源排出尝试顺序：(来源标记, 提示语, 取数函数)。"""
-        if self.source == "github":
+        if self.source in ("github", "github_proxy"):
             return [
                 ("github-api", "", self.latest),
                 ("github-manifest", tr("update.ghFallback"), self.manifest),
@@ -540,7 +543,26 @@ class Updater:
         progress: Callable[[int, int], None] | None = None,
         cancel=None,
     ) -> Path:
-        dest_dir = Path(dest_dir)
+        if not asset.name or Path(asset.name).name != asset.name or asset.name in (".", ".."):
+            raise UpdateError(tr("update.noPackage"))
+        urls = [asset.url]
+        expected = asset.digest.lower().removeprefix("sha256:")
+        # Only relay public release assets with an independently obtained digest.
+        if (self.source in ("auto", "github_proxy")
+                and re.fullmatch(r"[0-9a-f]{64}", expected)
+                and asset.url.startswith(f"https://github.com/{self.repo}/releases/download/")):
+            urls.insert(0, GITHUB_ACCELERATOR + asset.url)
+        for url in urls:
+            if cancel is not None and cancel.is_set():
+                raise UpdateError(tr("update.cancelled"))
+            try:
+                return self._download_from(url, asset, Path(dest_dir), progress, cancel, expected)
+            except UpdateError:
+                if url == asset.url or (cancel is not None and cancel.is_set()):
+                    raise
+        raise UpdateError(tr("update.noPackage"))
+
+    def _download_from(self, url, asset, dest_dir, progress, cancel, expected) -> Path:
         dest_dir.mkdir(parents=True, exist_ok=True)
         target = dest_dir / asset.name
         part = target.with_suffix(target.suffix + ".part")
@@ -548,10 +570,10 @@ class Updater:
         done = 0
         try:
             with new_client(max(60.0, self.timeout)) as client:
-                with client.stream("GET", asset.url, headers=self._headers()) as response:
-                    if response.status_code >= 400:
+                with client.stream("GET", url, headers={"User-Agent": USER_AGENT}) as response:
+                    if response.status_code != 200:
                         raise UpdateError(tr("update.downloadHttp", status=response.status_code))
-                    total = int(response.headers.get("content-length") or asset.size or 0)
+                    total = asset.size or int(response.headers.get("content-length") or 0)
                     with part.open("wb") as handle:
                         for chunk in response.iter_bytes(65536):
                             if cancel is not None and cancel.is_set():
@@ -561,18 +583,14 @@ class Updater:
                             done += len(chunk)
                             if progress is not None:
                                 progress(done, total)
-        except httpx.HTTPError as exc:
-            part.unlink(missing_ok=True)
+            if (asset.size and done != asset.size) or (expected and expected != digest.hexdigest()):
+                raise UpdateError(tr("update.checksum"))
+            os.replace(part, target)
+            return target
+        except (httpx.HTTPError, ValueError) as exc:
             raise UpdateError(tr("update.error", exc=exc)) from exc
-        except UpdateError:
+        finally:
             part.unlink(missing_ok=True)
-            raise
-        os.replace(part, target)
-        expected = (asset.digest or "").lower().removeprefix("sha256:")
-        if expected and expected != digest.hexdigest():
-            target.unlink(missing_ok=True)
-            raise UpdateError(tr("update.checksum"))
-        return target
 
     # ------------------------------------------------------------------ 应用
     def write_update_script(
@@ -581,6 +599,7 @@ class Updater:
         *,
         app_dir: Path | str,
         exe_name: str,
+        expected_version: str = "",
         pid: int | None = None,
         script_dir: Path | str | None = None,
     ) -> Path:
@@ -597,137 +616,158 @@ class Updater:
         pid = int(pid or os.getpid())
         script_dir = Path(script_dir) if script_dir else downloaded.parent
         script_dir.mkdir(parents=True, exist_ok=True)
-        script = script_dir / "apply-update.ps1"
+        from uuid import uuid4
 
-        if downloaded.suffix.lower() == ".exe":
-            body = _ps_replace_exe(downloaded, app_dir / exe_name, pid)
-        else:
-            body = _ps_replace_folder(downloaded, app_dir, exe_name, pid)
-
-        # PowerShell 5.1 只认带 BOM 的 UTF-8，没 BOM 会按系统代码页读，中文路径就成了问号。
-        script.write_text(body, encoding="utf-8-sig", errors="replace")
+        script = script_dir / f"apply-{uuid4().hex}.ps1"
+        if downloaded.suffix.lower() not in (".zip", ".exe") or Path(exe_name).name != exe_name:
+            raise UpdateError(tr("update.noPackage"))
+        # Fail before closing the app on a read-only installation.
+        if app_dir.is_dir():
+            with tempfile.NamedTemporaryFile(dir=app_dir):
+                pass
+        values = {
+            "package": str(downloaded.resolve()),
+            "appDir": str(app_dir.resolve()),
+            "exeName": exe_name,
+            "expectedVersion": expected_version,
+        }
+        header = "".join("$"+key+" = '"+value.replace("'", "''")+"'\n" for key, value in values.items())
+        script.write_text(header + f"$waitPid = {pid}\n" + _INSTALL, encoding="utf-8-sig")
         return script
 
     @staticmethod
     def launch_script(script: Path) -> None:
-        """无窗口地跑更新脚本，父进程随后退出也不影响它。"""
-        script = Path(script)
-        if script.suffix.lower() == ".bat":
-            argv = ["cmd", "/c", str(script)]
-        else:
-            argv = [
-                "powershell",
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-WindowStyle",
-                "Hidden",
-                "-File",
-                str(script),
-            ]
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-        subprocess.Popen(
-            argv,
-            cwd=str(script.parent),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-            creationflags=flags,
-        )
+        """Wait until the helper is running before allowing the host to exit."""
+        script = script.resolve()
+        ready = script.with_suffix(".ready")
+        log = script.parent / "IndexTranslate-update.log"
+        env = os.environ.copy()
+        # Windows PowerShell 5.1 cannot load PowerShell 7's archive/utility modules.
+        env.pop("PSMODULEPATH", None)
+        # A new onefile bootloader must not reuse the exiting process's _MEI directory.
+        for key in list(env):
+            if key.startswith("_PYI_") or key == "_MEIPASS2":
+                del env[key]
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        with log.open("ab") as output:
+            proc = subprocess.Popen(
+                [str(powershell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+                 "Bypass", "-WindowStyle", "Hidden", "-File", str(script)],
+                cwd=str(script.parent), env=env, stdin=subprocess.DEVNULL,
+                stdout=output, stderr=subprocess.STDOUT, close_fds=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        deadline = time.monotonic() + 8
+        while proc.poll() is None:
+            if ready.exists():
+                ready.unlink(missing_ok=True)
+                return
+            if time.monotonic() > deadline:
+                proc.terminate()
+                proc.wait(timeout=5)
+                break
+            time.sleep(0.05)
+        raise UpdateError(f"{tr('update.script')} ({proc.returncode})\n{log}")
 
 
-def _ps_quote(path: Path | str) -> str:
-    """PowerShell 单引号字符串里只要把单引号翻倍。"""
-    return str(path).replace("'", "''")
-
-
-def _ps_head(kind: str, pid: int) -> str:
-    return (
-        "$ErrorActionPreference = 'Stop'\n"
-        "$log = Join-Path $env:TEMP 'IndexTranslate-update.log'\n"
-        "function Write-Log([string]$message) {\n"
-        "    $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $message\n"
-        "    Add-Content -LiteralPath $log -Value $line -Encoding UTF8\n"
-        "}\n"
-        "function Invoke-WithRetry([scriptblock]$action) {\n"
-        "    for ($i = 0; $i -lt 20; $i++) {\n"
-        "        try { & $action; return } catch { Start-Sleep -Milliseconds 300 }\n"
-        "    }\n"
-        "    & $action\n"
-        "}\n"
-        f"Write-Log '{kind} update start'\n"
-        # $pid 是 PowerShell 的保留自动变量，不能拿来存我们的目标进程号
-        f"$waitPid = {pid}\n"
-        "try {\n"
-        "    while (Get-Process -Id $waitPid -ErrorAction SilentlyContinue) {\n"
-        "        Start-Sleep -Milliseconds 300\n"
-        "    }\n"
-    )
-
-
-def _ps_tail(app_dir: Path, exe_name: str) -> str:
-    exe = app_dir / exe_name
-    return (
-        "} catch {\n"
-        "    Write-Log ('FAILED: ' + $_.Exception.Message)\n"
-        "} finally {\n"
-        f"    Start-Sleep -Milliseconds 500\n"
-        f"    $exe = '{_ps_quote(exe)}'\n"
-        "    try {\n"
-        f"        if (Test-Path -LiteralPath $exe) {{\n"
-        f"            Start-Process -FilePath $exe -WorkingDirectory '{_ps_quote(app_dir)}'\n"
-        "            Write-Log 'relaunched'\n"
-        "        } else {\n"
-        "            Write-Log 'executable missing after update, cannot relaunch'\n"
-        "        }\n"
-        "    } catch {\n"
-        "        Write-Log ('relaunch FAILED: ' + $_.Exception.Message)\n"
-        "    }\n"
-        # 重启失败也必须把脚本删掉，否则下次更新会在同目录留下旧脚本
-        "    Start-Sleep -Milliseconds 1500\n"
-        "    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n"
-        "}\n"
-    )
-
-
-def _ps_replace_folder(archive: Path, app_dir: Path, exe_name: str, pid: int) -> str:
-    unpack = archive.parent / "update-unpack"
-    return (
-        _ps_head("folder", pid)
-        + f"    $archive = '{_ps_quote(archive)}'\n"
-        f"    $target = '{_ps_quote(app_dir)}'\n"
-        f"    $unpack = '{_ps_quote(unpack)}'\n"
-        "    if (Test-Path -LiteralPath $unpack) {\n"
-        "        Remove-Item -LiteralPath $unpack -Recurse -Force -ErrorAction SilentlyContinue\n"
-        "    }\n"
-        "    Expand-Archive -LiteralPath $archive -DestinationPath $unpack -Force\n"
-        "    $src = $unpack\n"
-        "    $inner = Get-ChildItem -LiteralPath $unpack -Directory | Select-Object -First 1\n"
-        "    if ($inner) { $src = $inner.FullName }\n"
-        "    robocopy $src $target /E /NFL /NDL /NJH /NJS /R:3 /W:2 | Out-Null\n"
-        "    if ($LASTEXITCODE -ge 8) { throw \"robocopy 失败，退出码 $LASTEXITCODE\" }\n"
-        "    Write-Log 'files copied'\n"
-        "    Remove-Item -LiteralPath $unpack -Recurse -Force -ErrorAction SilentlyContinue\n"
-        "    Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue\n"
-        "    Write-Log 'folder update ok'\n"
-        + _ps_tail(app_dir, exe_name)
-    )
-
-
-def _ps_replace_exe(downloaded: Path, target: Path, pid: int) -> str:
-    stage = downloaded.with_suffix(".new")
-    app_dir = target.parent
-    return (
-        _ps_head("onefile", pid)
-        + f"    $download = '{_ps_quote(downloaded)}'\n"
-        f"    $target = '{_ps_quote(target)}'\n"
-        f"    $stage = '{_ps_quote(stage)}'\n"
-        "    Copy-Item -LiteralPath $download -Destination $stage -Force\n"
-        "    Invoke-WithRetry { Move-Item -LiteralPath $stage -Destination $target -Force }\n"
-        "    Write-Log 'executable replaced'\n"
-        "    Remove-Item -LiteralPath $download -Force -ErrorAction SilentlyContinue\n"
-        "    Write-Log 'onefile update ok'\n"
-        + _ps_tail(app_dir, target.name)
-    )
+# Keep the helper independent of the installation, including the DLLs it replaces.
+_INSTALL = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$ready = [IO.Path]::ChangeExtension($PSCommandPath, '.ready')
+$exe = Join-Path $appDir $exeName
+$internal = Join-Path $appDir '_internal'
+$work = Join-Path $appDir ('.update-' + [guid]::NewGuid().ToString('N'))
+$backup = Join-Path $work 'previous.exe'
+$oldLib = Join-Path $work 'previous-internal'
+$folder = [IO.Path]::GetExtension($package) -eq '.zip'
+$committed = $false
+$keepBackup = $false
+function Write-Log([string]$message) {
+    [Console]::WriteLine(('{0:u} {1}' -f (Get-Date), $message))
+}
+function Get-ExeDigest([string]$path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($path)
+    try { [BitConverter]::ToString($sha.ComputeHash($stream)) }
+    finally { $stream.Dispose(); $sha.Dispose() }
+}
+function Invoke-WithRetry([scriptblock]$action) {
+    for ($i = 0; $i -lt 40; $i++) {
+        try { & $action; return } catch { Start-Sleep -Milliseconds 300 }
+    }
+    & $action
+}
+try {
+    if (!(Test-Path -LiteralPath $package -PathType Leaf)) { throw 'Package missing' }
+    [IO.Directory]::CreateDirectory($work) | Out-Null
+    Write-Log "Waiting for $waitPid to exit"
+    [IO.File]::WriteAllText($ready, 'ready')
+    $deadline = [DateTime]::UtcNow.AddSeconds(90)
+    while (Get-Process -Id $waitPid -ErrorAction SilentlyContinue) {
+        if ([DateTime]::UtcNow -gt $deadline) { throw 'Application did not exit' }
+        Start-Sleep -Milliseconds 250
+    }
+    $newExe = Join-Path $work 'new.exe'
+    if ($folder) {
+        $unpack = Join-Path $work 'unpack'
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory($package, $unpack)
+        $src = Join-Path $unpack 'IndexTranslate-desktop'
+        if (!(Test-Path -LiteralPath $src)) { $src = $unpack }
+        $newExe = Join-Path $src 'IndexTranslate-desktop.exe'
+        $newLib = Join-Path $src '_internal'
+        if (!(Test-Path -LiteralPath $newLib -PathType Container)) { throw 'Incomplete folder package' }
+    } else {
+        [IO.File]::Copy($package, $newExe)
+    }
+    $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($newExe).ProductVersion
+    if ($expectedVersion -and $version -ne $expectedVersion) { throw "Unexpected version $version" }
+    $hash = Get-ExeDigest $newExe
+    Invoke-WithRetry { [IO.File]::Move($exe, $backup) }
+    if ($folder) {
+        Invoke-WithRetry { [IO.Directory]::Move($internal, $oldLib) }
+        [IO.Directory]::Move($newLib, $internal)
+    }
+    [IO.File]::Move($newExe, $exe)
+    if ((Get-ExeDigest $exe) -ne $hash) { throw 'Installed EXE mismatch' }
+    Write-Log "Installed $version"
+    $start = [Diagnostics.ProcessStartInfo]::new($exe)
+    $start.WorkingDirectory = $appDir
+    $start.UseShellExecute = $false
+    $start.WindowStyle = 'Normal'
+    $child = [Diagnostics.Process]::Start($start)
+    if ($child.WaitForExit(3500)) { throw "Restart exited early ($($child.ExitCode))" }
+    $committed = $true
+    Write-Log "Relaunched $version PID $($child.Id)"
+    Remove-Item -LiteralPath $package -Force -ErrorAction SilentlyContinue
+} catch {
+    $reason = $_.Exception.Message
+    Write-Log "FAILED: $reason"
+    try {
+        if ([IO.Directory]::Exists($oldLib)) {
+            if ([IO.Directory]::Exists($internal)) { [IO.Directory]::Move($internal, $newLib) }
+            [IO.Directory]::Move($oldLib, $internal)
+        }
+        if ([IO.File]::Exists($backup)) {
+            if ([IO.File]::Exists($exe)) { [IO.File]::Move($exe, $newExe) }
+            [IO.File]::Move($backup, $exe)
+        }
+    } catch {
+        $keepBackup = $true
+        $reason += " / Rollback failed: $($_.Exception.Message) ($work)"
+        Write-Log $reason
+    }
+    if (!(Test-Path -LiteralPath $ready)) {
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.MessageBox]::Show("更新未完成，请手动安装。$reason " + [Environment]::NewLine + $package, 'IndexTranslate') | Out-Null
+    }
+} finally {
+    if (!$keepBackup -and [IO.Directory]::Exists($work)) {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+}
+if (!$committed) { exit 1 }
+"""

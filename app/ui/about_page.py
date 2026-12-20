@@ -469,7 +469,7 @@ class AboutPage(PageWidget):
         box.yesButton.setText("立即重启安装")
         box.cancelButton.setText("稍后")
         if box.exec():
-            self._apply_update(path)
+            self._apply_update(path, release.version)
         else:
             self._toast(
                 InfoBar.info,
@@ -477,7 +477,7 @@ class AboutPage(PageWidget):
                 "更新包已保存，下次可以再点「检查更新」安装。",
             )
 
-    def _apply_update(self, path) -> None:
+    def _apply_update(self, path, expected_version: str = "") -> None:
         from PyQt6.QtWidgets import QApplication
 
         from ..core.updater import Updater
@@ -494,21 +494,17 @@ class AboutPage(PageWidget):
             return
 
         try:
-            script = build_apply_script(Path(path))
+            script = build_apply_script(Path(path), expected_version)
             Updater.launch_script(script)
         except Exception as exc:  # noqa: BLE001
             self._toast(InfoBar.error, tr("update.script"), str(exc))
             return
 
-        # 先把托盘、代理、扩展收掉，再退出；批处理会等本进程消失才开始覆盖。
-        window = self.window()
-        shutdown = getattr(window, "_shutdown", None)
-        if callable(shutdown):
-            try:
-                shutdown()
-            except Exception:  # noqa: BLE001
-                pass
-        QApplication.instance().quit()
+        # Follow the tray's explicit exit path so closeEvent cannot hide the old instance.
+        quit_app = getattr(self.window(), "quit_app", None)
+        if callable(quit_app):
+            quit_app()
+        QApplication.exit(0)
 
     # ------------------------------------------------------------------ links
     def _open_project_page(self) -> None:

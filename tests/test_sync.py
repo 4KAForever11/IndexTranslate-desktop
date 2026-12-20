@@ -463,8 +463,10 @@ class UpdaterTests(unittest.TestCase):
             text = script.read_text(encoding="utf-8-sig", errors="replace")
             self.assertIn("Get-Process -Id $waitPid", text)
             self.assertIn("4321", text)
-            self.assertIn("robocopy", text)
-            self.assertIn("Expand-Archive", text)
+            self.assertIn("[IO.Directory]::Move", text)
+            self.assertIn("Get-ExeDigest", text)
+            self.assertIn("[Diagnostics.Process]::Start", text)
+            self.assertIn("ZipFile]::ExtractToDirectory", text)
             self.assertIn("IndexTranslate-desktop.exe", text)
             # $pid 是 PowerShell 保留变量，占用它会把等待逻辑写坏
             self.assertNotIn("$pid =", text)

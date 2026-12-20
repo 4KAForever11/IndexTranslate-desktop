@@ -16,7 +16,7 @@ from typing import Any
 APP_NAME = "IndexTranslate desktop"
 APP_PROJECT = "IndexTranslate-desktop"
 APP_SLUG = "IndexTranslate"
-VERSION = "2.6.0"
+VERSION = "2.6.1"
 BUILD_ID = 0  # Increment before rebuilding the same version; reset on version bump.
 
 API_BASE = "https://index-translate.bilibili.com/v1"
@@ -183,7 +183,7 @@ DEFAULTS: dict[str, Any] = {
     "sync_last_result": "",
     # 自动更新
     "update_channel": "stable",
-    "update_source": "auto",         # auto（GitHub 优先）| github | gitee
+    "update_source": "auto",         # auto | github_proxy | github | gitee
     "update_check_on_start": True,   # 启动 6 秒后自动查一次（仅打包版）
     "update_checked_at": 0.0,
     "update_skip_version": "",

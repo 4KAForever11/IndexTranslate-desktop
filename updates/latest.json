@@ -1,23 +1,23 @@
 {
   "app": "IndexTranslate-desktop",
-  "version": "2.6.0",
+  "version": "2.6.1",
   "build_id": 0,
-  "tag": "v2.6.0",
-  "name": "v2.6.0",
-  "page_url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/tag/v2.6.0",
-  "notes": "## IndexTranslate 桌面版 v2.6.0\n\n### 批量校对与翻译\n\n- 批量图片可按自然顺序查看缩略图与译文，重试失败项，导出 JSON / CSV，并校验回填内容。\n- 占位符异常可单独重翻，重翻时强化占位符约束。\n- 英文术语支持按需添加词形变体，提示已启用分组之间的术语冲突。\n- 划词和剪贴板监听可选显示来源进程名，默认关闭，不影响翻译缓存。\n- 补充简体中文、繁体中文和英文的常用设置与错误提示。\n\n### 稳定性与诊断\n\n- 代理和桌面翻译遇到 HTTP 429 时，对相应接口下的模型冷却 30 秒。/v1/stats 新增缓存命中率和排队等待 P95。\n- WebDAV 同步遇到同一记录在 60 秒内产生不同内容时暂停自动合并，手动同步前可查看冲突摘要。\n- 扩展中心可预检目录权限、依赖、源站与镜像连通性，并可单独验证扩展包的 SHA-256。\n- 更新器支持通过 build_id 识别后续同版本热修。\n\n### Windows 64 位下载\n\n- 推荐下载 IndexTranslate-desktop-2.6.0-win64.zip，完整解压后运行目录中的 EXE。\n- 单文件版请下载 IndexTranslate-desktop-2.6.0-win64-onefile.exe。\n- 实时字幕 1.2.2、OCR 1.1.0 和 PDF 双语 1.1.0 为可选扩展，已安装相同版本的用户无需重装。\n- v2.5.0 及更早版本若自动更新失败，请退出托盘程序后手动更新，保留原数据目录。",
+  "tag": "v2.6.1",
+  "name": "v2.6.1",
+  "page_url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/tag/v2.6.1",
+  "notes": "## v2.6.1 更新安装修复\n\n**如果旧版点“重启安装”后没有自动打开或版本仍未变化，请先从托盘退出，再手动安装一次本版。** 本次安装仍由旧版更新器负责，修复从安装 v2.6.1 后生效。\n\n- 修复部分 Windows 环境下解压失败、覆盖后仍打开旧程序和单文件版重启异常。更新助手就绪后才退出，校验目标版本并自动启动，失败时尝试回滚。\n- 自动模式和新增的“GitHub 国内加速”优先通过 gh-proxy.gdpicp.top 下载带 SHA-256 的 GitHub 安装包，失败时回退直连。也可选择“GitHub 直连”。\n- 安装日志保存在数据目录的 updates/IndexTranslate-update.log。\n\n### Windows 64 位\n\n推荐下载 IndexTranslate-desktop-2.6.1-win64.zip，完整解压后运行目录里的 EXE。单文件版请下载 IndexTranslate-desktop-2.6.1-win64-onefile.exe 并替换旧文件。原有扩展无需重装。",
   "assets": [
     {
-      "name": "IndexTranslate-desktop-2.6.0-win64.zip",
-      "size": 65361391,
-      "sha256": "985e5826ada92d406177dc1d5e8c8b1467e25b3525955c0333d949d60ea2e30c",
-      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.6.0/IndexTranslate-desktop-2.6.0-win64.zip"
+      "name": "IndexTranslate-desktop-2.6.1-win64.zip",
+      "size": 65364118,
+      "sha256": "2c24c1d33b8b38a11fc7ab2a656e9cf4f4a7bb88f0ae65c6046f89b0b38b8abc",
+      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.6.1/IndexTranslate-desktop-2.6.1-win64.zip"
     },
     {
-      "name": "IndexTranslate-desktop-2.6.0-win64-onefile.exe",
-      "size": 63629322,
-      "sha256": "ec6f1521911cc39d640d5c5e62759c3eb80e6aecd5b24cbc597d7c79c6854264",
-      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.6.0/IndexTranslate-desktop-2.6.0-win64-onefile.exe"
+      "name": "IndexTranslate-desktop-2.6.1-win64-onefile.exe",
+      "size": 63632984,
+      "sha256": "a1322088280995acaee80302866466141a6aef1134b63f3d83c0a68df1570bb9",
+      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.6.1/IndexTranslate-desktop-2.6.1-win64-onefile.exe"
     }
   ]
 }
