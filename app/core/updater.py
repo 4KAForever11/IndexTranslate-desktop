@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+from .i18n import t as tr
+
 import hashlib
 import json
 import os
@@ -19,7 +21,7 @@ from typing import Any, Callable
 import httpx
 
 from .api_client import new_client
-from .config import APP_PROJECT, VERSION, data_dir
+from .config import APP_PROJECT, BUILD_ID, VERSION, data_dir
 
 GITHUB_API = "https://api.github.com"
 DEFAULT_REPO = "4KAForever11/IndexTranslate-desktop"
@@ -85,6 +87,11 @@ class Asset:
         return self.name.lower().endswith(".exe")
 
 
+def _build_id(data: dict[str, Any]) -> int:
+    value = str(data.get("build_id", ""))
+    return int(value) if re.fullmatch(r"[0-9]{1,18}", value) else 0
+
+
 @dataclass
 class ReleaseInfo:
     tag: str
@@ -95,6 +102,11 @@ class ReleaseInfo:
     published_at: str = ""
     prerelease: bool = False
     assets: list[Asset] = field(default_factory=list)
+    build_id: int = 0
+
+    @property
+    def display_version(self) -> str:
+        return f"{self.version} (build {self.build_id})" if self.build_id else self.version
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> "ReleaseInfo":
@@ -120,6 +132,7 @@ class ReleaseInfo:
             page_url=str(data.get("html_url") or ""),
             # Gitee 的发行版接口给的是 created_at，没有 published_at
             published_at=str(data.get("published_at") or data.get("created_at") or ""),
+            build_id=_build_id(data),
             prerelease=bool(data.get("prerelease")),
             assets=assets,
         )
@@ -153,6 +166,7 @@ class ReleaseInfo:
             notes=str(data.get("notes") or data.get("body") or ""),
             page_url=str(data.get("page_url") or data.get("html_url") or ""),
             published_at=str(data.get("published_at") or ""),
+            build_id=_build_id(data),
             prerelease=bool(data.get("prerelease")),
             assets=assets,
         )
@@ -193,6 +207,7 @@ class UpdateStatus:
             "message": self.message,
             "available": self.available,
             "version": self.release.version if self.release else "",
+            "build_id": self.release.build_id if self.release else 0,
             "checked_at": self.checked_at,
             "source": self.source,
         }
@@ -206,6 +221,7 @@ class Updater:
         *,
         repo: str = DEFAULT_REPO,
         current_version: str = VERSION,
+        current_build_id: int = BUILD_ID,
         channel: str = "stable",
         timeout: float = CHECK_TIMEOUT,
         api_base: str = GITHUB_API,
@@ -217,6 +233,7 @@ class Updater:
     ) -> None:
         self.repo = repo
         self.current_version = current_version
+        self.current_build_id = current_build_id
         self.channel = channel or "stable"
         self.timeout = timeout
         self.api_base = api_base.rstrip("/")
@@ -250,11 +267,7 @@ class Updater:
 
     @staticmethod
     def _rate_limit_message() -> str:
-        return (
-            "GitHub 接口限流（HTTP 403）：未登录请求按出口 IP 每小时只给 60 次，"
-            "共享网络的出口很容易用光。可以稍后再试、把更新源换成「Gitee 镜像」，"
-            "或点「打开发布页」手动下载。"
-        )
+        return tr("update.limit")
 
     def _get(self, path: str, *, base: str | None = None, headers: dict[str, str] | None = None) -> Any:
         url = f"{base or self.api_base}{path}"
@@ -262,17 +275,17 @@ class Updater:
             with new_client(self.timeout) as client:
                 response = client.get(url, headers=headers or self._headers())
         except httpx.HTTPError as exc:
-            raise UpdateError(f"连接更新服务器失败：{exc}") from exc
+            raise UpdateError(tr("update.connect", exc=exc)) from exc
         if response.status_code == 404:
             return None
         if response.status_code in (403, 429):
             raise UpdateError(self._rate_limit_message())
         if response.status_code >= 400:
-            raise UpdateError(f"更新检查失败：HTTP {response.status_code}。")
+            raise UpdateError(tr("update.http", status=response.status_code))
         try:
             return response.json()
         except json.JSONDecodeError as exc:
-            raise UpdateError("更新服务器返回了无法解析的内容。") from exc
+            raise UpdateError(tr("update.invalid")) from exc
 
     # ------------------------------------------------------------------ 镜像清单
     def _get_manifest(self, url: str) -> dict[str, Any]:
@@ -280,15 +293,15 @@ class Updater:
             with new_client(self.timeout) as client:
                 response = client.get(url, headers={"User-Agent": USER_AGENT})
         except httpx.HTTPError as exc:
-            raise UpdateError(f"连接镜像失败：{exc}") from exc
+            raise UpdateError(tr("update.mirror", exc=exc)) from exc
         if response.status_code >= 400:
-            raise UpdateError(f"镜像返回 HTTP {response.status_code}。")
+            raise UpdateError(tr("update.mirrorHttp", status=response.status_code))
         try:
             data = response.json()
         except json.JSONDecodeError as exc:
-            raise UpdateError("镜像清单不是合法 JSON。") from exc
+            raise UpdateError(tr("update.json")) from exc
         if not isinstance(data, dict) or not (data.get("tag") or data.get("version")):
-            raise UpdateError("镜像清单缺少版本号。")
+            raise UpdateError(tr("update.noVersion"))
         return data
 
     def manifest(self) -> ReleaseInfo | None:
@@ -327,7 +340,7 @@ class Updater:
             raise UpdateError("；".join(errors))
         return None
 
-    def _enrich_assets(self, release: ReleaseInfo) -> ReleaseInfo:
+    def _enrich_assets(self, release: ReleaseInfo, *, github: bool = False) -> ReleaseInfo:
         """用仓库清单补齐 Gitee 发行版缺失的信息（失败就算了，不阻塞检查）。
 
         Gitee 的附件对象只有名字和下载地址：既没有 `sha256`，也没有 `size`。
@@ -336,13 +349,23 @@ class Updater:
         """
         need_digest = any(not asset.digest for asset in release.assets)
         need_size = any(not asset.size for asset in release.assets)
-        if not release.assets or not (need_digest or need_size):
+        same = release.version == self.current_version
+        if not same and (github or not (need_digest or need_size)):
             return release
         try:
-            manifest = self.manifest_gitee()
-        except UpdateError:
+            manifest = self.manifest() if github else self.manifest_gitee()
+        except (UpdateError, TypeError, ValueError):
             return release
-        if manifest is None or manifest.tag != release.tag:
+        if manifest is None or manifest.version != release.version:
+            return release
+        minimum_build = max(release.build_id, self.current_build_id) if same else release.build_id
+        if manifest.build_id > minimum_build:
+            # Keep the new build's asset URLs and checksums together.
+            if manifest.assets:
+                return manifest
+            release.build_id = manifest.build_id
+            return release
+        if release.build_id != manifest.build_id:
             return release
         known = {asset.name: asset for asset in manifest.assets}
         for asset in release.assets:
@@ -360,18 +383,18 @@ class Updater:
         if self.source == "github":
             return [
                 ("github-api", "", self.latest),
-                ("github-manifest", "（GitHub 接口不可用，已改用静态清单）", self.manifest),
+                ("github-manifest", tr("update.ghFallback"), self.manifest),
             ]
         if self.source == "gitee":
             return [
                 ("gitee-api", "", self.latest_gitee),
-                ("gitee-manifest", "（Gitee 接口不可用，已改用镜像清单）", self.manifest_gitee),
+                ("gitee-manifest", tr("update.gtFallback"), self.manifest_gitee),
             ]
         return [
             ("github-api", "", self.latest),
-            ("github-manifest", "（GitHub 接口不可用，已改用静态清单）", self.manifest),
-            ("gitee-api", "（GitHub 不可用，已改用 Gitee 镜像）", self.latest_gitee),
-            ("gitee-manifest", "（GitHub 不可用，已改用 Gitee 镜像清单）", self.manifest_gitee),
+            ("github-manifest", tr("update.ghFallback"), self.manifest),
+            ("gitee-api", tr("update.mirrorFallback"), self.latest_gitee),
+            ("gitee-manifest", tr("update.manifestFallback"), self.manifest_gitee),
         ]
 
     # ------------------------------------------------------------------ 缓存
@@ -387,6 +410,8 @@ class Updater:
             return None
         if data.get("current") != self.current_version:
             return None
+        if data.get("current_build_id", 0) != self.current_build_id:
+            return None
         if (data.get("source") or "auto") != self.source:
             return None      # 换了更新源就别复用上一来源的结果
         try:
@@ -401,11 +426,13 @@ class Updater:
     def _write_cache(self, release: ReleaseInfo, source: str = "") -> None:
         payload = {
             "current": self.current_version,
+            "current_build_id": self.current_build_id,
             "source": self.source,
-            "checked_at": round(time.time(), 3),
+            "checked_at": time.time(),
             "release": {
                 "tag": release.tag,
                 "version": release.version,
+                "build_id": release.build_id,
                 "name": release.name,
                 "notes": release.notes,
                 "page_url": release.page_url,
@@ -447,7 +474,8 @@ class Updater:
         checked_at = round(time.time(), 3)
         if release is None:
             return UpdateStatus(ok=True, message="还没有发布任何版本。", checked_at=checked_at, source=source)
-        available = is_newer(release.version, self.current_version)
+        hotfix = release.version == self.current_version and release.build_id > self.current_build_id
+        available = is_newer(release.version, self.current_version) or hotfix
         if not available:
             return UpdateStatus(
                 ok=True,
@@ -458,7 +486,9 @@ class Updater:
             )
         return UpdateStatus(
             ok=True,
-            message=f"发现新版本 {release.version}（当前 {self.current_version}）。{note}",
+            message=(tr("update.hotfix", version=release.version, old=self.current_build_id,
+                        new=release.build_id) if hotfix else
+                     f"发现新版本 {release.version}（当前 {self.current_version}）。") + note,
             release=release,
             available=True,
             checked_at=checked_at,
@@ -490,14 +520,16 @@ class Updater:
                 errors.append(f"{key}：{exc}")
                 continue
             if release is None:
-                errors.append(f"{key}：没有返回任何版本")
+                errors.append(tr("update.noResult", provider=key))
                 continue
-            if key.startswith("gitee"):
+            if key == "github-api" and release.version == self.current_version:
+                release = self._enrich_assets(release, github=True)
+            elif key == "gitee-api":
                 release = self._enrich_assets(release)
             self._write_cache(release, source=key)
             return self._status(release, note, source=key)
 
-        raise UpdateError("；".join(errors) or "更新检查失败。")
+        raise UpdateError(" · ".join(errors) or tr("update.checkFailed"))
 
     # ------------------------------------------------------------------ 下载
     def download(
@@ -518,12 +550,12 @@ class Updater:
             with new_client(max(60.0, self.timeout)) as client:
                 with client.stream("GET", asset.url, headers=self._headers()) as response:
                     if response.status_code >= 400:
-                        raise UpdateError(f"下载失败：HTTP {response.status_code}。")
+                        raise UpdateError(tr("update.downloadHttp", status=response.status_code))
                     total = int(response.headers.get("content-length") or asset.size or 0)
                     with part.open("wb") as handle:
                         for chunk in response.iter_bytes(65536):
                             if cancel is not None and cancel.is_set():
-                                raise UpdateError("下载已取消。")
+                                raise UpdateError(tr("update.cancelled"))
                             handle.write(chunk)
                             digest.update(chunk)
                             done += len(chunk)
@@ -531,7 +563,7 @@ class Updater:
                                 progress(done, total)
         except httpx.HTTPError as exc:
             part.unlink(missing_ok=True)
-            raise UpdateError(f"下载失败：{exc}") from exc
+            raise UpdateError(tr("update.error", exc=exc)) from exc
         except UpdateError:
             part.unlink(missing_ok=True)
             raise
@@ -539,7 +571,7 @@ class Updater:
         expected = (asset.digest or "").lower().removeprefix("sha256:")
         if expected and expected != digest.hexdigest():
             target.unlink(missing_ok=True)
-            raise UpdateError("下载文件校验失败（SHA-256 不匹配），已删除。")
+            raise UpdateError(tr("update.checksum"))
         return target
 
     # ------------------------------------------------------------------ 应用

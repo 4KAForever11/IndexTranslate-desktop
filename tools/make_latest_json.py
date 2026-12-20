@@ -24,7 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from app.core.config import APP_PROJECT, VERSION  # noqa: E402
+from app.core.config import APP_PROJECT, BUILD_ID, VERSION  # noqa: E402
 
 REPO = "4KAForever11/IndexTranslate-desktop"
 HOSTS = {
@@ -94,6 +94,7 @@ def main() -> int:
     payload = {
         "app": APP_PROJECT,
         "version": args.version,
+        "build_id": BUILD_ID,
         "tag": tag,
         "name": tag,
         "page_url": f"{host_base}/{repo}/releases/tag/{tag}",

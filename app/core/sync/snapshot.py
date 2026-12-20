@@ -11,15 +11,19 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
-import shutil
 import sqlite3
 import threading
 import time
 import uuid as uuidlib
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
+
+from ..config import DEFAULTS
+from ..glossary_db import DEFAULT_GROUP
 
 SNAPSHOT_VERSION = 1
 KIND_TERM = "glossary_term"
@@ -61,6 +65,39 @@ def _now() -> float:
 
 def _norm(text: str) -> str:
     return (text or "").strip().casefold()
+
+
+def _fingerprint(data: dict) -> str:
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def conflict_summary(local: dict, remote: dict, window: float = 60) -> str:
+    """Compare the same keys the LWW merge uses. Never include preference values."""
+    current = {(r["kind"], r["key"]): r for r in local["records"]}
+    lines = []
+    for entry in remote["records"]:
+        if not isinstance(entry, dict):
+            continue
+        kind, key = str(entry.get("kind")), str(entry.get("key"))
+        here = current.get((kind, key))
+        if not here:
+            continue
+        try:
+            delta = float(entry.get("updated_at")) - here["updated_at"]
+        except (ValueError, TypeError):
+            continue
+        if abs(delta) > window:
+            continue
+        deleted = bool(entry.get("deleted"))
+        if deleted == here["deleted"] and (deleted or entry.get("data") == here["data"]):
+            continue
+        winner = "云端" if delta > 0 else "本地"
+        removing = deleted if delta > 0 else here["deleted"]
+        action = f"按{winner}记录删除" if removing else f"保留{winner}版本"
+        lines.append(f"{kind} · {' '.join(key.split())[:42]} · 相差 {abs(delta):.1f}s · {action}")
+    if not lines:
+        return ""
+    return f"发现 {len(lines)} 项冲突，按修改时间合并的结果如下\n" + "\n".join(lines[:6])
 
 
 @dataclass
@@ -119,13 +156,15 @@ class SyncMetaDB:
             self._conn = sqlite3.connect(":memory:", check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
+        if "fingerprint" not in {row[1] for row in self._conn.execute("PRAGMA table_info(meta)")}:
+            self._conn.execute("ALTER TABLE meta ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''")
         self._conn.commit()
 
     # ------------------------------------------------------------------ 读
     def get(self, kind: str, key: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT kind, key, uuid, updated_at, deleted FROM meta WHERE kind=? AND key=?",
+                "SELECT kind, key, uuid, updated_at, deleted, fingerprint FROM meta WHERE kind=? AND key=?",
                 (kind, key),
             ).fetchone()
         return dict(row) if row else None
@@ -165,6 +204,10 @@ class SyncMetaDB:
                 )
             self._conn.commit()
         return {"kind": kind, "key": key, "uuid": record_id, "updated_at": stamp, "deleted": 0}
+
+    def remember(self, kind: str, key: str, digest: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE meta SET fingerprint=? WHERE kind=? AND key=?", (digest, kind, key))
 
     def mark_deleted(self, kind: str, key: str) -> None:
         with self._lock:
@@ -268,6 +311,7 @@ def build_snapshot(
     settings: dict[str, Any] | None = None,
     meta: SyncMetaDB,
     device: str = "",
+    before_pull: bool = False,
 ) -> dict[str, Any]:
     """生成本地快照（含墓碑）。
 
@@ -280,11 +324,16 @@ def build_snapshot(
 
     for (kind, key), data in sorted(current.items()):
         row = meta.get(kind, key)
-        if row is None:
+        digest = _fingerprint(data)
+        # An untouched default on a new device has no local edit time.
+        default = ((kind == KIND_PREF and data["value"] == DEFAULTS.get(key))
+                   or (kind == KIND_GROUP and data == {"name": DEFAULT_GROUP, "enabled": True}))
+        if row is None and before_pull and default:
+            continue
+        if row is None or row["deleted"] or (row["fingerprint"] and row["fingerprint"] != digest):
             row = meta.touch(kind, key)
-        elif row["deleted"]:
-            # 本地又加回来了：视为一次新写入
-            row = meta.touch(kind, key)
+        if row.get("fingerprint") != digest:
+            meta.remember(kind, key, digest)
         payload.append(
             {
                 "kind": kind,
@@ -359,8 +408,10 @@ def backup_database(path: Path | str) -> Path | None:
         return None
     target = source.with_suffix(source.suffix + ".bak")
     try:
-        shutil.copy2(source, target)
-    except OSError:
+        # Copy committed WAL pages as well as the main database.
+        with closing(sqlite3.connect(source)) as db, closing(sqlite3.connect(target)) as backup:
+            db.backup(backup)
+    except (sqlite3.Error, OSError):
         return None
     return target
 
@@ -399,9 +450,10 @@ def merge_snapshot(
 
             if kind == KIND_TERM:
                 if deleted:
-                    term = str(data.get("term") or key.split("|")[-1])
-                    group = data.get("group") or None
-                    glossary_db.delete(term, group)
+                    group_key, _, term = key.partition("|")
+                    group = next((g for g, _ in glossary_db.groups() if _norm(g) == group_key), None)
+                    if group and term:
+                        glossary_db.delete(term, group)
                     stats.deleted += 1
                 else:
                     term = str(data.get("term") or "").strip()
@@ -417,6 +469,7 @@ def merge_snapshot(
             elif kind == KIND_GROUP:
                 name = str(data.get("name") or "").strip()
                 if deleted:
+                    name = next((g for g, _ in glossary_db.groups() if _norm(g) == key), "")
                     if name:
                         glossary_db.delete_group(name)
                         stats.deleted += 1
@@ -470,6 +523,7 @@ def merge_snapshot(
                 continue
 
             meta.apply_remote(kind, key, record_id=record_id, updated_at=updated_at, deleted=deleted)
+            meta.remember(kind, key, "" if deleted else _fingerprint(data))
         except Exception as exc:  # 单条失败不影响整次合并
             stats.errors.append(f"{entry.get('key', '')}: {exc}")
     return stats

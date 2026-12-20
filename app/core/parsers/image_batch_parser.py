@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+import csv
+import hashlib
+import json
 import re
 from pathlib import Path
 
@@ -59,6 +62,8 @@ class ImageBatchParser(BaseDocumentParser):
         mode: ExportMode = "bilingual",
     ) -> Path:
         ordered = sorted(units, key=lambda u: u.unit_index)
+        if output_path.suffix.lower() in (".csv", ".json"):
+            return export_review(output_path, ordered)
         as_text = output_path.suffix.lower() == ".txt"
         if not output_path.suffix:
             output_path = output_path.with_suffix(".md")
@@ -100,6 +105,71 @@ class ImageBatchParser(BaseDocumentParser):
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
         return output_path
+
+
+def _csv_cell(value: str) -> str:
+    # Prevent spreadsheet formulas and preserve leading apostrophes on round-trip.
+    return "'" + value if value.lstrip().startswith(("=", "+", "-", "@", "'")) else value
+
+
+def _revision(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def export_review(path: Path, units: list[TranslationUnit], job_id: str = "") -> Path:
+    rows = [
+        dict(job_id=job_id, index=u.unit_index, image=str(u.image_path), source=u.source_text,
+             translation=u.translated_text, status=u.status, error=u.error_msg,
+             revision=_revision(u.translated_text))
+        for u in sorted(units, key=lambda u: u.unit_index)
+    ]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix.lower() == ".csv":
+        with path.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=(
+                "job_id", "index", "image", "source", "translation", "status", "error", "revision"))
+            writer.writeheader()
+            for row in rows:
+                writer.writerow({k: _csv_cell(str(v)) for k, v in row.items()})
+    else:
+        path.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+def read_review(path: Path, units: list[TranslationUnit], job_id: str) -> dict[int, str]:
+    """Validate the entire file before allowing any database writes."""
+    is_csv = path.suffix.lower() == ".csv"
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        if is_csv:
+            reader = csv.DictReader(stream, strict=True)
+            fields = reader.fieldnames or []
+            if len(set(fields)) != len(fields):
+                raise ValueError("CSV 列名重复")
+            rows = list(reader)
+        else:
+            rows = json.load(stream)
+    if not isinstance(rows, list) or len(rows) != len(units):
+        raise ValueError("校对条数与图片任务不一致")
+    expected = {str(u.unit_index): u for u in units}
+    changes = {}
+    for n, row in enumerate(rows, 1):
+        if not isinstance(row, dict) or None in row or row.get("job_id") != job_id:
+            raise ValueError(f"第 {n} 条任务标识或格式有误")
+        unit = expected.pop(str(row.get("index")), None)
+        if unit is None or not unit.is_image or row.get("image") != unit.image_path:
+            raise ValueError(f"第 {n} 条序号重复或原图不匹配")
+        text = row.get("translation")
+        if not isinstance(text, str) or (unit.translated_text and not text.strip()):
+            raise ValueError(f"第 {n} 条译文缺失或格式有误")
+        if is_csv and text.startswith("'") and _csv_cell(text[1:]) == text:
+            text = text[1:]
+        if text == unit.translated_text or row.get("revision") == _revision(text):
+            continue
+        if row.get("revision") != _revision(unit.translated_text):
+            raise ValueError(f"第 {n} 条本地译文已改变或版本信息缺失，请重新导出校对")
+        if text.strip():
+            changes[unit.unit_index] = text
+    return changes
 
 
 def _relative(image_path: Path, output_path: Path) -> str:

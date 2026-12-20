@@ -47,7 +47,7 @@ class BatchJobRunner(QThread):
     def __init__(self, db: BatchJobDB, parent=None) -> None:
         super().__init__(parent)
         self._db = db
-        self._queue: "queue.Queue[str]" = queue.Queue()
+        self._queue: queue.Queue[tuple[str, set[int] | None]] = queue.Queue()
         self._stop = threading.Event()
         self._resume = threading.Event()
         self._resume.set()
@@ -55,10 +55,10 @@ class BatchJobRunner(QThread):
         self._current_job = ""
 
     # -------------------------------------------------------------- public API
-    def enqueue(self, job_id: str) -> None:
+    def enqueue(self, job_id: str, indices: set[int] | None = None) -> None:
         """把任务排进队列；线程会在后台自动开始处理。"""
         self._stop.clear()
-        self._queue.put(job_id)
+        self._queue.put((job_id, indices))
         if not self.isRunning():
             self.start()
 
@@ -94,22 +94,23 @@ class BatchJobRunner(QThread):
     def run(self) -> None:  # noqa: D401 - QThread entry
         while not self._stop.is_set():
             try:
-                job_id = self._queue.get(timeout=0.2)
+                job_id, indices = self._queue.get(timeout=0.2)
             except queue.Empty:
                 if not self._queue.empty():
                     continue
                 break
             if self._stop.is_set():
                 break
-            self._process_job(job_id)
+            self._process_job(job_id, indices)
         self._current_job = ""
 
     # --------------------------------------------------------------------- jobs
-    def _process_job(self, job_id: str) -> None:
+    def _process_job(self, job_id: str, indices: set[int] | None = None) -> None:
         job = self._db.job(job_id)
         if not job:
             return
-        pending = self._db.pending_units(job_id)
+        pending = (self._db.pending_units(job_id) if indices is None else
+                   [u for u in self._db.units(job_id) if u.unit_index in indices])
         if not pending:
             self._db.set_status(job_id, "done")
             self.jobFinished.emit(job_id)
@@ -130,7 +131,7 @@ class BatchJobRunner(QThread):
             counts = self._db.counts(job_id)
             self.jobProgress.emit(job_id, counts["done"], counts["failed"], counts["total"])
 
-        stopped = self._stop.is_set()
+        stopped = self._stop.is_set() or counts["pending"] or counts["running"]
         self._db.set_status(job_id, STATUS_PENDING if stopped else "done")
         self.jobFinished.emit(job_id)
         self._current_job = ""
@@ -163,9 +164,10 @@ class BatchJobRunner(QThread):
             warn = ""
             mapping = unit.meta.get("mapping") or {}
             if mapping:
-                text, missing = Guard.restore(text, mapping)
-                if missing:
-                    warn = f"占位符可能被改动：{'、'.join(missing)}"
+                invalid = [raw for token, raw in mapping.items() if text.count(token) != 1]
+                text, _ = Guard.restore(text, mapping)
+                if invalid:
+                    warn = f"占位符可能被改动：{'、'.join(invalid)}"
 
             self._db.update_unit(
                 job_id, index, status=STATUS_DONE, translated_text=text, warn=warn, error_msg=""
@@ -200,7 +202,7 @@ class BatchJobRunner(QThread):
             instruction=instruction,
             model=str(job.get("model") or settings.get("model") or ""),
             glossary_group=job.get("glossary_group"),
-            use_cache=True,
+            use_cache=not unit.warn,
             stream=False,
             scene="document",
             extra={"timeout": float(settings.get("timeout", 120) or 120)},
@@ -216,6 +218,9 @@ class BatchJobRunner(QThread):
         mapping = unit.meta.get("mapping") or {}
         if mapping:
             parts.append(Guard.hint_for(mapping))
+            if unit.warn:
+                parts.append("上次占位符校验失败。以下标记必须各出现且仅出现一次，"
+                             "保留括号、大小写和编号，输出前逐个核对，只返回译文：" + " ".join(mapping))
         return "\n".join(p for p in parts if p).strip()
 
     @staticmethod

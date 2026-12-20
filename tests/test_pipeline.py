@@ -212,6 +212,15 @@ class PromptParityAtEngineLevelTests(unittest.TestCase):
 class FallbackTests(_PipelineBase):
     mode = "429_then_ok"
 
+    def test_429_skips_primary_on_next_request(self) -> None:
+        pipeline = self.make_pipeline(chain=[("index_translate", "Index-Translate-9B")])
+        for _ in range(2):
+            list(pipeline.execute_stream(self.request()))
+        self.assertEqual(self.handler.calls, [
+            "Index-Translate-35B-A3B", "Index-Translate-9B", "Index-Translate-9B"
+        ])
+        self.assertEqual(pipeline.limiter.stats()["queue_samples"], 3)
+
     def test_falls_back_to_next_model_before_first_token(self) -> None:
         pipeline = self.make_pipeline(chain=[("index_translate", "Index-Translate-9B")])
         chunks = list(pipeline.execute_stream(self.request()))

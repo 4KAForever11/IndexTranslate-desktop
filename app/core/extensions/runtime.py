@@ -4,6 +4,8 @@ UI 只跟这个对象打交道：它按需拉起 Sidecar、按空闲时间回收
 """
 from __future__ import annotations
 
+from ..i18n import t as tr
+
 from typing import Any
 
 from PyQt6.QtCore import QObject, pyqtSignal
@@ -136,17 +138,17 @@ class ExtensionRuntime(QObject):
     def ping(self, ext_id: str) -> tuple[bool, str]:
         client = self.client(ext_id)
         if client is None:
-            return False, "扩展未安装或已停用。"
+            return False, tr("extensions.off")
         try:
             result = client.ping(timeout=25.0)
         except SidecarError as exc:
             return False, str(exc)
         deps = result.get("deps")
-        note = f"版本 {result.get('version', '?')}"
+        note = tr("extensions.version", version=result.get("version", "?"))
         if isinstance(deps, dict):
             missing = [name for name, ok in deps.items() if not ok]
             if missing:
-                note += f"；缺少依赖：{'、'.join(missing)}"
+                return False, tr("extensions.missing", deps=", ".join(missing)) + " · " + note
         return True, note
 
     def model_path(self, ext_id: str) -> str:

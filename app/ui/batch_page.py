@@ -8,16 +8,17 @@
 
 from __future__ import annotations
 
-import time
+from collections import Counter
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QPainter
+from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QImageReader, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
+    QLabel,
     QSizePolicy,
     QTableWidgetItem,
     QVBoxLayout,
@@ -28,19 +29,25 @@ from qfluentwidgets import (
     FluentIcon,
     InfoBar,
     InfoBarPosition,
+    MessageBox,
+    PlainTextEdit,
     PrimaryPushButton,
     PushButton,
     SmoothScrollArea,
     TitleLabel,
     TogglePushButton,
+    ToolButton,
 )
 
 from ..core import settings
 from ..core.batch import BatchJobDB, BatchJobRunner
 from ..core.config import MODEL_IDS, data_dir, model_label
 from ..core.glossary_db import DEFAULT_GROUP
+from ..core.i18n import t as tr
+from ..core.parsers.image_batch_parser import export_review, read_review
 from ..core.languages import source_languages, target_languages
 from ..core.parsers import (
+    Guard,
     STATUS_TEXT,
     parser_by_id,
     parser_for,
@@ -123,6 +130,75 @@ class JobCard(Card):
         if event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit(self.job_id)
         super().mousePressEvent(event)
+
+
+class ReviewDrawer(Card):
+    retry = pyqtSignal(int)
+
+    def __init__(self, parent):
+        super().__init__(parent, radius=8)
+        self.units = []
+        self.index = 0
+        outer = QVBoxLayout(self)
+        bar = QHBoxLayout()
+        self.previous = ToolButton(FluentIcon.LEFT_ARROW)
+        self.next = ToolButton(FluentIcon.RIGHT_ARROW)
+        self.previous.setToolTip(tr("review.previous"))
+        self.next.setToolTip(tr("review.next"))
+        self.name = TextLabel("", size=12, bold=True)
+        self.name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.name.setTextFormat(Qt.TextFormat.PlainText)
+        self.retry_one = PushButton(FluentIcon.SYNC, tr("review.retry"))
+        bar.addWidget(self.previous)
+        bar.addWidget(self.next)
+        bar.addWidget(self.name, 1)
+        bar.addWidget(self.retry_one)
+        outer.addLayout(bar)
+        body = QHBoxLayout()
+        self.preview = QLabel()
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.result = PlainTextEdit()
+        self.result.setReadOnly(True)
+        body.addWidget(self.preview, 1)
+        body.addWidget(self.result, 1)
+        outer.addLayout(body, 1)
+        self.previous.clicked.connect(lambda: self.display(self.index - 1))
+        self.next.clicked.connect(lambda: self.display(self.index + 1))
+        self.retry_one.clicked.connect(lambda: self.retry.emit(self.units[self.index].unit_index))
+        self.hide()
+
+    def display(self, index: int, *, reload_image=True):
+        if not self.units:
+            return
+        self.index = max(0, min(index, len(self.units) - 1))
+        unit = self.units[self.index]
+        self.previous.setEnabled(self.index > 0)
+        self.next.setEnabled(self.index + 1 < len(self.units))
+        self.retry_one.setVisible(unit.status == STATUS_FAILED)
+        self.name.setText(f"{self.index + 1}/{len(self.units)}  {unit.location}")
+        self.name.setToolTip(str(unit.image_path))
+        self.result.setPlainText(unit.error_msg or unit.translated_text or STATUS_TEXT.get(unit.status, ""))
+        if reload_image:
+            reader = QImageReader(str(unit.image_path))
+            reader.setAutoTransform(True)
+            if reader.size().isValid():
+                if max(reader.size().width(), reader.size().height()) > 1400:
+                    reader.setScaledSize(reader.size().scaled(QSize(1400, 1400), Qt.AspectRatioMode.KeepAspectRatio))
+            self._image = QPixmap.fromImage(reader.read())
+            self._fit()
+
+    def _fit(self):
+        if self._image.isNull():
+            self.preview.setText(tr("review.unavailable"))
+        else:
+            self.preview.setPixmap(self._image.scaled(
+                self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "_image"):
+            self._fit()
 
 
 class BatchPage(PageWidget):
@@ -215,12 +291,24 @@ class BatchPage(PageWidget):
             filters.addWidget(button)
         self.filter_buttons["all"].setChecked(True)
         filters.addStretch(1)
-        self.unit_state = MutedLabel("", size=11)
-        filters.addWidget(self.unit_state)
+        self.review_button = TogglePushButton(tr("review.open"))
+        self.review_button.clicked.connect(self._toggle_review)
+        self.import_button = PushButton(tr("review.import"))
+        self.import_button.clicked.connect(self._import_review)
+        self.warn_button = PushButton(FluentIcon.SYNC, tr("review.warnings"))
+        self.warn_button.clicked.connect(self._retry_warnings)
+        for button in (self.review_button, self.import_button, self.warn_button):
+            filters.addWidget(button)
         right.addLayout(filters)
 
         self.table = self._build_table()
         right.addWidget(self.table, 1)
+        self.drawer = ReviewDrawer(self)
+        self.drawer.retry.connect(lambda index: self._retry({index}))
+        right.addWidget(self.drawer, 1)
+        self.unit_state = MutedLabel("", size=11)
+        self.unit_state.setWordWrap(True)
+        right.addWidget(self.unit_state)
         body.addLayout(right, 1)
         outer.addLayout(body, 1)
 
@@ -267,17 +355,14 @@ class BatchPage(PageWidget):
             self.export_combo.addItem(label, userData=code)
         actions.addWidget(self.export_combo)
 
-        hint = MutedLabel("失败只影响单个单元，可单独重试。", size=11)
-        hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        hint.setToolTip("每个文件（或一批图片）独立成任务；失败的单元可以只重试它自己。")
-        self.toolbar_hint = hint
-        actions.addWidget(hint, 1)
+        actions.addStretch(1)
         self.start_button = PrimaryPushButton("开始翻译")
         self.start_button.setFixedWidth(112)
         self.pause_button = PushButton("暂停")
         self.pause_button.setFixedWidth(72)
         self.pause_button.setEnabled(False)
         self.retry_button = PushButton(FluentIcon.SYNC, "重试失败")
+        self.retry_button.setToolTip("仅重试当前任务中失败的单元")
         self.retry_button.setFixedWidth(104)
         self.export_button = PushButton(FluentIcon.SAVE, "导出")
         self.export_button.setFixedWidth(88)
@@ -534,21 +619,28 @@ class BatchPage(PageWidget):
         if not target:
             self._warn("没有选中的任务", "先在左边选一个任务。")
             return
-        count = self.db.reset_failed(target)
-        if not count:
+        indices = {u.unit_index for u in self.db.failed_units(target)}
+        if not indices:
             self._warn("没有失败的单元", "当前任务没有失败条目。")
             return
-        self.db.set_status(target, STATUS_PENDING)
-        self.runner.enqueue(target)
+        self._retry(indices)
+
+    def _retry_warnings(self):
+        self._retry({u.unit_index for u in self._units if u.warn and u.meta.get("mapping")})
+
+    def _retry(self, indices):
+        if not indices or self._queued or self.runner.current_job:
+            return
+        self.runner.enqueue(self._selected, indices)
         self._queued += 1
         self._refresh_actions()
-        self._load_units()
 
     # ------------------------------------------------------------------ runner
     def _connect_runner(self) -> None:
         self.runner.unitUpdated.connect(self._on_unit_updated)
         self.runner.jobProgress.connect(self._on_job_progress)
         self.runner.jobFinished.connect(self._on_job_finished)
+        self.runner.finished.connect(self._refresh_actions)
         self.runner.notice.connect(self.unit_state.setText)
 
     def _on_unit_updated(self, job_id: str, index: int, status: str, text: str) -> None:
@@ -557,11 +649,13 @@ class BatchPage(PageWidget):
         for row, unit in enumerate(self._units):
             if unit.unit_index != index:
                 continue
-            unit.status = status
-            unit.translated_text = text if status == STATUS_DONE else unit.translated_text
-            if status == STATUS_FAILED:
-                unit.error_msg = text
-            self._fill_row(row, unit)
+            self._units[row] = self.db.unit(job_id, index) or unit
+            if self._filter == "all":
+                self._fill_row(row, self._units[row])
+            else:
+                self._render_units()
+            if self.review_button.isChecked() and self.drawer.index == row:
+                self.drawer.display(row, reload_image=False)
             break
         self._update_unit_state()
 
@@ -595,7 +689,48 @@ class BatchPage(PageWidget):
     # ------------------------------------------------------------------- units
     def _load_units(self) -> None:
         self._units = self.db.units(self._selected) if self._selected else []
+        if getattr(self, "_drawer_job", None) != self._selected:
+            self._drawer_job = self._selected
+            self.review_button.setChecked(False)
+            self.drawer.index = 0
+            self._toggle_review(False)
+        self.drawer.units = self._units
+        if self.review_button.isChecked():
+            self.drawer.display(self.drawer.index)
         self._render_units()
+
+    def _toggle_review(self, checked):
+        self.drawer.setVisible(checked)
+        self.table.setVisible(not checked)
+        for key, button in self.filter_buttons.items():
+            button.setVisible(not checked and (key != "warn" or not self._is_image_job()))
+        if checked:
+            row = self.table.currentRow()
+            visible = self._visible_units()
+            self.drawer.display(self._units.index(visible[row]) if 0 <= row < len(visible) else 0)
+        else:
+            self._set_filter("all")
+            self.table.selectRow(self.drawer.index)
+
+    def _is_image_job(self):
+        return self._jobs.get(self._selected, {}).get("parser_id") == "image_batch"
+
+    def _import_review(self):
+        path, _ = QFileDialog.getOpenFileName(self, tr("review.import"), "", "JSON / CSV (*.json *.csv)")
+        if not path:
+            return
+        try:
+            changes = read_review(Path(path), self._units, self._selected)
+            if not changes:
+                self.unit_state.setText(tr("review.unchanged"))
+                return
+            if not MessageBox(tr("review.import"), tr("review.confirm", n=len(changes)), self.window()).exec():
+                return
+            self.db.apply_review(self._selected, changes)
+            self.reload_jobs()
+            self.unit_state.setText(tr("review.applied", n=len(changes)))
+        except Exception as exc:
+            self._error(str(exc))
 
     def _visible_units(self) -> list[TranslationUnit]:
         if self._filter == "failed":
@@ -656,18 +791,32 @@ class BatchPage(PageWidget):
         text = item.text().strip()
         if text == unit.translated_text:
             return
+        mapping = unit.meta.get("mapping") or {}
+        warn = ""
+        if mapping and text:
+            _, restored = Guard.protect(text)
+            if Counter(restored.values()) != Counter(mapping.values()) or Guard.has_tokens(text):
+                warn = "占位符可能被改动：" + "、".join(mapping.values())
         self.db.update_unit(
             self._selected,
             unit.unit_index,
             translated_text=text,
             status=STATUS_DONE if text else STATUS_PENDING,
+            warn=warn,
+            error_msg="",
         )
+        unit.warn = warn
+        unit.status = STATUS_DONE if text else STATUS_PENDING
+        unit.error_msg = ""
         unit.translated_text = text
         self._counts[self._selected] = self.db.counts(self._selected)
         card = self._cards.get(self._selected)
         if card is not None:
             card.set_counts(self._counts[self._selected])
-        self._update_unit_state()
+        self._update_count_label()
+        self._refresh_actions()
+        # Qt still owns the active editor during itemChanged.
+        QTimer.singleShot(0, self._render_units)
 
     def _set_filter(self, key: str) -> None:
         self._filter = key
@@ -702,22 +851,39 @@ class BatchPage(PageWidget):
             self._error("找不到对应的解析器，无法导出。")
             return
         units = self.db.units(self._selected)
-        if not any(u.status == STATUS_DONE for u in units):
+        images = self._is_image_job()
+        if not images and not any(u.status == STATUS_DONE for u in units):
             self._warn("没有可导出的内容", "先翻译至少一个单元。")
             return
 
         mode = str(self.export_combo.currentData() or "bilingual")
         files = [Path(f) for f in job.get("files") or []]
-        suffix = files[0].suffix if files else ".md"
+        suffix = files[0].suffix if files and not images else ".md"
         default_dir = Path(settings.get("batch_last_dir", "") or Path.home())
-        default = str(default_dir / f"{Path(str(job.get('title') or '导出')).stem}.{mode}{suffix}")
-        path, _ = QFileDialog.getSaveFileName(
-            self, "导出翻译结果", default, "所有文件 (*.*)"
+        stem = Path(str(job.get("title") or "导出")).stem
+        default = str(default_dir / (f"{stem}-{mode}" if images else f"{stem}.{mode}{suffix}"))
+        path, selected = QFileDialog.getSaveFileName(
+            self, "导出翻译结果", default,
+            "Markdown (*.md);;TXT (*.txt);;JSON (*.json);;CSV (*.csv)" if images else "所有文件 (*.*)"
         )
         if not path:
             return
         try:
-            out = parser.export(files, units, Path(path), mode)
+            destination = Path(path)
+            if images:
+                formats = (".md", ".txt", ".json", ".csv")
+                suffix = next((s for s in formats if "*" + s in selected), None)
+                if destination.suffix.lower() not in formats:
+                    destination = Path(path + (suffix or ".md"))
+                elif suffix and destination.suffix.lower() != suffix:
+                    destination = destination.with_suffix(suffix)
+                if destination != Path(path) and destination.exists():
+                    if not MessageBox("覆盖文件", f"{destination.name} 已存在，是否覆盖？", self.window()).exec():
+                        return
+            if images and destination.suffix.lower() in (".json", ".csv"):
+                out = export_review(destination, units, self._selected)
+            else:
+                out = parser.export(files, units, destination, mode)
             extras = list(getattr(parser, "last_extras", []) or [])
         except Exception as exc:
             self._error(f"导出失败：{exc}")
@@ -736,7 +902,16 @@ class BatchPage(PageWidget):
         self.pause_button.setEnabled(busy)
         if not busy and self.pause_button.text() != "暂停":
             self.pause_button.setText("暂停")
-        self.retry_button.setEnabled(bool(self._selected))
+        images = self._is_image_job()
+        self.review_button.setVisible(images)
+        self.import_button.setVisible(images)
+        self.import_button.setEnabled(not busy)
+        self.drawer.retry_one.setEnabled(not busy)
+        self.warn_button.setVisible(not images and any(u.warn for u in self._units))
+        self.warn_button.setEnabled(not busy)
+        self.retry_button.setEnabled(bool(self._selected) and not busy)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers if busy
+                                   else QAbstractItemView.EditTrigger.DoubleClicked)
         self.export_button.setEnabled(bool(self._selected))
 
     def _warn(self, title: str, content: str) -> None:

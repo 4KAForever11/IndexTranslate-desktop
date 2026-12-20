@@ -158,6 +158,7 @@ class TranslatePopup(QWidget):
         body.addLayout(header)
 
         self.source_label = MutedLabel("", size=11)
+        self.source_label.setTextFormat(Qt.TextFormat.PlainText)
         self.source_label.setWordWrap(True)
         self.source_label.setMaximumHeight(38)
         body.addWidget(self.source_label)
@@ -226,7 +227,7 @@ class TranslatePopup(QWidget):
         return self._pinned
 
     # ------------------------------------------------------------------ show
-    def show_for(self, text: str, *, target_lang: str | None = None) -> None:
+    def show_for(self, text: str, *, target_lang: str | None = None, source_process: str = "") -> None:
         """弹出并开始翻译。``text`` 为空时只提示，不发请求。"""
         text = (text or "").strip()
         self.stop()
@@ -237,13 +238,14 @@ class TranslatePopup(QWidget):
         self.copy_button.setEnabled(False)
 
         if not text:
-            self.source_label.setText("")
+            self.source_label.setText(source_process)
             self._set_status("没有取到选中的文字", colors()["warn"])
             self._place_near_cursor()
             self._show()
             return
 
-        self.source_label.setText(text if len(text) <= 120 else text[:120] + "…")
+        prefix = f"[{source_process}] " if source_process else ""
+        self.source_label.setText(prefix + (text if len(text) <= 120 else text[:120] + "…"))
         code = str(target_lang or settings.get("target_lang", "zh") or "zh")
         self._lang_label.setText(f"· {display_name(code)}")
         self._set_status("正在翻译…", colors()["accent"])

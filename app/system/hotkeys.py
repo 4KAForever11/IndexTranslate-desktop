@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+from ..core.i18n import t as tr
+
 import ctypes
 from ctypes import wintypes
 from typing import Iterable
@@ -79,19 +81,19 @@ class HotkeyError(RuntimeError):
 
 def _describe_error(sequence: str, code: int | None) -> str:
     if code == ERROR_HOTKEY_ALREADY_REGISTERED:
-        return f"快捷键 {sequence} 已被其他程序占用，换一个组合试试。"
+        return tr("hotkey.conflict", sequence=sequence)
     if code == ERROR_ACCESS_DENIED:
-        return f"没有权限注册快捷键 {sequence}，请尝试以管理员身份运行。"
+        return tr("hotkey.denied", sequence=sequence)
     if code:
-        return f"全局热键 {sequence} 注册失败（错误码 {code}）。"
-    return f"全局热键 {sequence} 注册失败。"
+        return tr("hotkey.code", sequence=sequence, code=code)
+    return tr("hotkey.failed", sequence=sequence)
 
 
 def parse_sequence(sequence: str) -> tuple[int, int]:
     """``"Ctrl+Alt+T"`` → ``(modifiers, virtual_key)``。"""
     parts = [p.strip() for p in str(sequence or "").replace(" ", "").split("+") if p.strip()]
     if not parts:
-        raise HotkeyError("快捷键不能为空。")
+        raise HotkeyError(tr("hotkey.empty"))
 
     modifiers = 0
     key: int | None = None
@@ -101,7 +103,7 @@ def parse_sequence(sequence: str) -> tuple[int, int]:
             modifiers |= _MODIFIER_NAMES[lowered]
             continue
         if key is not None:
-            raise HotkeyError(f"快捷键「{sequence}」只能包含一个主键。")
+            raise HotkeyError(tr("hotkey.one", sequence=sequence))
         if len(part) == 1 and part.isalnum():
             key = ord(part.upper())
         elif lowered in _NAMED_KEYS:
@@ -109,12 +111,12 @@ def parse_sequence(sequence: str) -> tuple[int, int]:
         elif lowered.startswith("f") and lowered[1:].isdigit() and 1 <= int(lowered[1:]) <= 24:
             key = 0x70 + int(lowered[1:]) - 1
         else:
-            raise HotkeyError(f"无法识别的按键「{part}」。")
+            raise HotkeyError(tr("hotkey.unknown", part=part))
 
     if key is None:
-        raise HotkeyError(f"快捷键「{sequence}」缺少主键，例如 Ctrl+Alt+T。")
+        raise HotkeyError(tr("hotkey.main", sequence=sequence))
     if not modifiers:
-        raise HotkeyError(f"快捷键「{sequence}」需要至少一个修饰键（Ctrl/Alt/Shift/Win）。")
+        raise HotkeyError(tr("hotkey.mod", sequence=sequence))
     return modifiers, key
 
 
@@ -178,14 +180,14 @@ class HotkeyManager(QObject):
 
             app = QApplication.instance()
         if app is None:
-            raise HotkeyError("热键管理器需要在 QApplication 之后初始化。")
+            raise HotkeyError(tr("hotkey.app"))
         app.installNativeEventFilter(self._filter)
         self._installed = True
 
     def register(self, action: str, sequence: str) -> bool:
         """注册一个动作的热键（会先注销同名动作）。失败抛 :class:`HotkeyError`。"""
         if _user32 is None:  # pragma: no cover - 非 Windows
-            raise HotkeyError("全局热键仅支持 Windows。")
+            raise HotkeyError(tr("hotkey.win"))
         self.unregister(action)
 
         modifiers, vk = parse_sequence(sequence)

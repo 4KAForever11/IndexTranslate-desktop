@@ -37,6 +37,8 @@ from ..core import settings
 from ..core.config import DEFAULT_MODEL, MAX_INPUT_CHARS, MODELS
 from ..core.glossary_db import GlossaryDB
 from ..core.history_db import HistoryDB
+from ..core.i18n import t as tr
+from ..system.clipboard_bridge import foreground_process_name
 from ..core.image_utils import SUPPORTED_FILTER, human_size
 from ..core.styles import find_style, load_styles, style_text
 from ..workers.translation_worker import TranslationRequest, TranslationWorker
@@ -119,6 +121,9 @@ class TranslatePage(PageWidget):
         self._default_instruction = ""
         self._overlay = None
         self._last_clip_text = ""
+        self._clip_process = ""
+        self._editor_process = ""
+        self._request_process = ""
         self._clip_timer = QTimer(self)
         self._clip_timer.setSingleShot(True)
         self._clip_timer.setInterval(280)  # 防抖：连续复制只取最后一次
@@ -311,6 +316,7 @@ class TranslatePage(PageWidget):
         layout.addLayout(footer)
 
         self.editor.textChanged.connect(self._update_counter)
+        self.editor.textChanged.connect(self._clear_context)
         self.editor.imagePasted.connect(self.set_image_from_qimage)
         self.drop_area.fileDropped.connect(self.set_image_from_path)
         self.drop_area.clicked.connect(self.pick_image)
@@ -487,8 +493,14 @@ class TranslatePage(PageWidget):
         else:
             self._set_status("剪贴板监听已关闭", colors()["muted"])
 
+    def _clear_context(self):
+        self._editor_process = ""
+        self.src_meta.clear()
+        self.src_meta.setToolTip("")
+
     def _on_clipboard_changed(self) -> None:
         if self.watch_button.isChecked():
+            self._clip_process = foreground_process_name() if settings.get("show_source_process", False) else ""
             self._clip_timer.start()
 
     def _apply_clipboard(self) -> None:
@@ -509,6 +521,7 @@ class TranslatePage(PageWidget):
             return
         self.clear_image()
         self.editor.setPlainText(text)
+        self._editor_process = self._clip_process
         self._update_counter()
         window = self.window()
         visible = window is not None and window.isVisible() and not window.isMinimized()
@@ -790,6 +803,13 @@ class TranslatePage(PageWidget):
             kind="image" if self.has_image else "text",
         )
 
+        self._request_process = (self._editor_process if not self.has_image
+                                 and settings.get("show_source_process", False) else "")
+        conflicts = self.glossary_db.conflicts(text) if text and settings.get("use_glossary", True) else {}
+        self.src_meta.setText(tr("terms.hits", n=len(conflicts)) if conflicts else "")
+        self.src_meta.setToolTip("\n".join(
+            term + " · " + " / ".join(f"{name}: {value}" for name, value in matches.items())
+            for term, matches in conflicts.items()))
         self.output.clear()
         self.copy_button.setEnabled(False)
         self.elapsed_label.setText("")
@@ -857,6 +877,7 @@ class TranslatePage(PageWidget):
             target_lang=self.tgt_combo.currentData() or "zh",
             model=self.model_combo.currentData() or "",
             image_thumb=self._thumbnail,
+            source_process=self._request_process if settings.get("show_source_process", False) else "",
             elapsed_ms=elapsed_ms,
             keep=int(settings.get("keep_history", 500) or 0),
         )

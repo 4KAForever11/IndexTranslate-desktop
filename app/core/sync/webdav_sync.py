@@ -21,6 +21,7 @@ from .snapshot import (
     build_snapshot,
     backup_database,
     merge_snapshot,
+    conflict_summary,
     parse_snapshot,
     snapshot_json,
 )
@@ -41,6 +42,7 @@ class SyncResult:
     pulled: int = 0
     uploaded: bool = False
     downloaded: bool = False
+    conflicts: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -50,6 +52,7 @@ class SyncResult:
             "pulled": self.pulled,
             "uploaded": self.uploaded,
             "downloaded": self.downloaded,
+            "conflicts": self.conflicts,
         }
 
 
@@ -200,7 +203,7 @@ class SyncService:
         self._settings.save()
 
     # ------------------------------------------------------------------ 动作
-    def _snapshot(self) -> dict[str, Any]:
+    def _snapshot(self, *, before_pull: bool = False) -> dict[str, Any]:
         values = self._settings.values() if hasattr(self._settings, "values") else {}
         return build_snapshot(
             self._glossary,
@@ -208,6 +211,7 @@ class SyncService:
             settings=values,
             meta=self._meta,
             device=self._device,
+            before_pull=before_pull,
         )
 
     def _record_result(self, result: SyncResult) -> SyncResult:
@@ -235,7 +239,7 @@ class SyncService:
             )
         )
 
-    def pull(self) -> SyncResult:
+    def pull(self, *, confirm: Callable[[str], bool] | None = None) -> SyncResult:
         client = self._client()
         try:
             raw = client.download()
@@ -251,7 +255,12 @@ class SyncService:
             return self._record_result(SyncResult(ok=False, message=str(exc)))
 
         with self._lock:
-            backup_database(self._db_path)
+            report = conflict_summary(self._snapshot(before_pull=True), snapshot)
+            if report and (confirm is None or not confirm(report)):
+                return self._record_result(SyncResult(
+                    ok=False, message="同步暂停，请在设置中手动同步并确认冲突。", conflicts=report))
+            if self._db_path.exists() and backup_database(self._db_path) is None:
+                return self._record_result(SyncResult(ok=False, message="本地备份失败，已停止合并。"))
             stats = merge_snapshot(
                 snapshot,
                 self._glossary,
@@ -267,12 +276,13 @@ class SyncService:
                 message=f"已合并云端快照：{message}",
                 pulled=stats.added + stats.updated,
                 downloaded=True,
+                conflicts=report,
             )
         )
 
-    def sync_now(self) -> SyncResult:
+    def sync_now(self, *, confirm: Callable[[str], bool] | None = None) -> SyncResult:
         """先拉后推：先吸收别人的修改，再把自己的写上去。"""
-        pulled = self.pull()
+        pulled = self.pull(confirm=confirm)
         if not pulled.ok:
             return pulled
         pushed = self.push()
@@ -286,6 +296,7 @@ class SyncService:
                 pulled=pulled.pulled,
                 uploaded=True,
                 downloaded=pulled.downloaded,
+                conflicts=pulled.conflicts,
             )
         )
 

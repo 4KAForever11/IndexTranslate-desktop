@@ -18,6 +18,8 @@ implemented; the upstream path is preserved so other suffixes still work.
 
 from __future__ import annotations
 
+from .i18n import t as tr
+
 import json
 import threading
 import time
@@ -29,7 +31,7 @@ import httpx
 from .api_client import new_client
 from .config import API_BASE, DEFAULT_MODEL, MODELS, data_dir
 from .proxy_cache import ProxyCache
-from .proxy_throttle import RequestGate
+from .proxy_throttle import ModelCooldowns, RequestGate
 from .proxy_utils import (
     completion_json,
     extract_json_text,
@@ -185,6 +187,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self._replay(str(hit["content"]), str(hit.get("model") or payload["model"]), want_stream)
                 return
 
+        cooldowns = self._state["cooldowns"]
+        waits = [cooldowns.remaining(base, model) for base, model, _, _ in self._attempts(payload)]
+        if waits and min(waits):
+            self._error(429, tr("rate.cooldown", seconds=min(waits)), "rate_limited")
+            return
         gate: RequestGate | None = self._state.get("gate")
         if gate is None:  # pragma: no cover - only before start()
             self._forward(payload, want_stream, cache, cache_key)
@@ -194,7 +201,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             if not admitted:
                 self._error(
                     503,
-                    "本地代理排队超时：请降低并发或稍后重试（设置 → 代理优化）。",
+                    tr("proxy.queue"),
                     "rate_limited",
                 )
                 return
@@ -252,7 +259,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         last_status = 502
         last_message = "Upstream request failed"
 
+        cooldowns = self._state["cooldowns"]
+        skipped = []
+        committed = False
         for api_base, model, api_key, native in attempts:
+            if wait := cooldowns.remaining(api_base, model):
+                skipped.append(wait)
+                continue
             body = dict(payload)
             body["model"] = model
             if not native:
@@ -272,6 +285,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 with new_client(timeout) as client:
                     with client.stream("POST", url, json=body, headers=headers) as response:
                         if response.status_code >= 400:
+                            if response.status_code == 429:
+                                cooldowns.block(api_base, model)
                             error_body = response.read()
                             last_status = response.status_code
                             last_message = _upstream_message(error_body, response.status_code)
@@ -283,17 +298,24 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 )
                                 return
                             continue
+                        committed = want_stream and "event-stream" in response.headers.get("content-type", "")
                         self._relay_success(
                             response, want_stream, model, cache, cache_key
                         )
                         return
             except httpx.HTTPError as exc:
+                if committed:
+                    self.close_connection = True
+                    return
                 last_status = 502
-                last_message = f"上游请求失败：{exc.__class__.__name__}"
+                last_message = tr("proxy.upstream", reason=exc.__class__.__name__)
                 continue
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 return
 
+        if skipped and len(skipped) == len(attempts):
+            self._error(429, tr("rate.cooldown", seconds=min(skipped)), "rate_limited")
+            return
         self._error(last_status if last_status >= 400 else 502, last_message)
 
     def _relay_raw(self, status: int, body: bytes, content_type: str | None) -> None:
@@ -336,7 +358,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     self.wfile.write(b"\r\n")
                     self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                    break
+                    return
             else:
                 try:
                     self.wfile.write(b"0\r\n\r\n")
@@ -401,16 +423,16 @@ def _upstream_message(body: bytes, status: int) -> str:
     try:
         parsed = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        return f"上游返回 HTTP {status}"
+        return tr("proxy.http", status=status)
     if isinstance(parsed, dict):
         error = parsed.get("error")
         if isinstance(error, dict) and error.get("message"):
-            return f"上游返回 HTTP {status}：{error['message']}"
+            return tr("proxy.response", status=status, reason=error["message"])
         if isinstance(error, str) and error:
-            return f"上游返回 HTTP {status}：{error}"
+            return tr("proxy.response", status=status, reason=error)
         if parsed.get("message"):
-            return f"上游返回 HTTP {status}：{parsed['message']}"
-    return f"上游返回 HTTP {status}"
+            return tr("proxy.response", status=status, reason=parsed["message"])
+    return tr("proxy.http", status=status)
 
 
 class _ProxyServer_(ThreadingHTTPServer):
@@ -458,6 +480,7 @@ class ProxyServer:
             "timeout": self._timeout,
             "policy": self._policy,
             "gate": self._gate,
+            "cooldowns": ModelCooldowns(),
             "cache": None,
             "glossary": glossary,
             "glossary_cache": None,
@@ -521,7 +544,7 @@ class ProxyServer:
         try:
             httpd = _ProxyServer_(("127.0.0.1", self.port), _ProxyHandler)
         except OSError as exc:
-            raise RuntimeError(f"端口 {self.port} 无法监听：{exc}") from exc
+            raise RuntimeError(tr("proxy.portError", port=self.port, exc=exc)) from exc
         self.port = int(httpd.server_port)  # port=0 means "pick a free port"
         httpd.state = self._state  # type: ignore[attr-defined]
         self._httpd = httpd

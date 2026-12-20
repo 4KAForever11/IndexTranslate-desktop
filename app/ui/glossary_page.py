@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 from qfluentwidgets import (
+    CheckBox,
     ComboBox,
     InfoBar,
     InfoBarPosition,
@@ -33,6 +34,8 @@ from qfluentwidgets import (
 
 from ..core import settings
 from ..core.glossary_db import DEFAULT_GROUP, GlossaryDB
+from ..core.i18n import t as tr
+from ..core.term_match import suggested_forms
 from .theme import Card, MutedLabel, PageWidget
 
 try:  # fluent's styled table; plain Qt table is a safe fallback
@@ -128,10 +131,21 @@ class GlossaryPage(PageWidget):
         add_layout.addWidget(self.add_button)
         outer.addWidget(add_card)
 
+        forms = QHBoxLayout()
+        self.form_checks = {key: CheckBox(tr("terms." + key)) for key in ("plural", "past")}
+        for check in self.form_checks.values():
+            forms.addWidget(check)
+        forms.addStretch(1)
+        self.expand_button = PushButton(tr("terms.expand"))
+        forms.addWidget(self.expand_button)
+        outer.addLayout(forms)
+        self.expand_button.clicked.connect(self._expand_selected)
+        self.term_edit.textChanged.connect(self._preview_forms)
+
         self.table = TableWidget(self)
-        self.table.setColumnCount(2)
-        self.table.setHorizontalHeaderLabels(["术语", "译法"])
-        for column in range(2):
+        self.table.setColumnCount(3)
+        self.table.setHorizontalHeaderLabels(["术语", "译法", tr("terms.groups")])
+        for column in range(3):
             header_item = self.table.horizontalHeaderItem(column)
             if header_item is not None:
                 header_item.setTextAlignment(ALIGN_LEFT)
@@ -154,6 +168,7 @@ class GlossaryPage(PageWidget):
         header_view.setFixedHeight(38)
         header_view.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header_view.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header_view.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         outer.addWidget(self.table, 1)
 
         self._debounce = QTimer(self)
@@ -271,6 +286,7 @@ class GlossaryPage(PageWidget):
             for term, translation in self.glossary_db.all(self._current_group)
             if not keyword or keyword in term.lower() or keyword in translation.lower()
         ]
+        overlaps = self.glossary_db.conflicts()
         self._loading = True
         try:
             self.table.setRowCount(len(terms))
@@ -282,6 +298,15 @@ class GlossaryPage(PageWidget):
                 value_item = QTableWidgetItem(translation)
                 value_item.setTextAlignment(ALIGN_LEFT)
                 self.table.setItem(row, 1, value_item)
+                matches = overlaps.get(term.casefold(), {})
+                detail = ""
+                if self._current_group in matches:
+                    key = "terms.conflict" if len(set(matches.values())) > 1 else "terms.repeat"
+                    detail = tr(key) + " · " + " / ".join(f"{k}: {v}" for k, v in matches.items())
+                note = QTableWidgetItem(detail)
+                note.setFlags(note.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                note.setToolTip(detail)
+                self.table.setItem(row, 2, note)
         finally:
             self._loading = False
         total = self.glossary_db.count()
@@ -298,9 +323,31 @@ class GlossaryPage(PageWidget):
         if not term:
             return
         self.glossary_db.upsert(term, item.text().strip(), self._current_group)
+        self._debounce.start()
         self.changed.emit()
 
     # ----------------------------------------------------------------- actions
+    def _preview_forms(self, text):
+        variants = suggested_forms(text.strip())
+        for kind, check in self.form_checks.items():
+            sample = variants.get(kind, "")
+            check.setText(tr("terms." + kind) + (" · " + sample[:24] if sample else ""))
+            check.setToolTip(sample)
+
+    def _selected_forms(self):
+        return [k for k, check in self.form_checks.items() if check.isChecked()]
+
+    def _expand_selected(self):
+        forms = self._selected_forms()
+        rows = self.table.selectionModel().selectedRows()
+        if not forms or not rows:
+            self._error(tr("terms.select"))
+            return
+        entries = [(self.table.item(i.row(), 0).text(), self.table.item(i.row(), 1).text()) for i in rows]
+        self.glossary_db.write_terms(entries, self._current_group, forms)
+        self.refresh()
+        self.changed.emit()
+
     def _add_term(self) -> None:
         term = self.term_edit.text().strip()
         if not term:
@@ -312,7 +359,8 @@ class GlossaryPage(PageWidget):
                 parent=self,
             )
             return
-        self.glossary_db.upsert(term, self.value_edit.text().strip(), self._current_group)
+        self.glossary_db.write_terms([(term, self.value_edit.text().strip())],
+                                     self._current_group, self._selected_forms())
         self.term_edit.clear()
         self.value_edit.clear()
         self.refresh()
@@ -358,7 +406,18 @@ class GlossaryPage(PageWidget):
         if not text:
             self._error("无法识别文件编码，请另存为 UTF-8 后重试。")
             return
-        added = self.glossary_db.import_lines(text.splitlines(), self._current_group)
+        forms = self._selected_forms()
+        if Path(path).suffix.lower() == ".csv":
+            import csv
+            import io
+            pairs = [(r[0].strip(), r[1].strip()) for r in csv.reader(io.StringIO(text))
+                     if len(r) >= 2 and r[0].strip()]
+        else:
+            pairs = []
+        if pairs:
+            added = self.glossary_db.write_terms(pairs, self._current_group, forms)
+        else:
+            added = self.glossary_db.import_lines(text.splitlines(), self._current_group, forms=forms)
         self.refresh()
         self.changed.emit()
         InfoBar.success(

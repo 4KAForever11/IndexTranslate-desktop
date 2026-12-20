@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 from .models import ALL_GROUPS
-from .term_match import term_hits
+from .term_match import suggested_forms, term_hits
 
 DEFAULT_GROUP = "默认"
 SCHEMA_VERSION = 2
@@ -210,29 +210,52 @@ class GlossaryDB:
                 self._conn.execute("DELETE FROM terms WHERE group_name = ?", (group,))
             self._conn.commit()
 
-    def import_lines(self, lines: Iterable[str], group: Optional[str] = None) -> int:
+    def import_lines(self, lines: Iterable[str], group: Optional[str] = None, *,
+                     forms: Iterable[str] = ()) -> int:
         """Bulk import; returns how many rows were written."""
         group_name = (group or "").strip() or DEFAULT_GROUP
-        self.ensure_group(group_name)
-        added = 0
+        entries = {}
+        for line in lines:
+            line = (line or "").strip().lstrip("\ufeff")
+            if not line or line.startswith("#"):
+                continue
+            parts = _SPLIT.split(line, maxsplit=1)
+            term = parts[0].strip()
+            if term:
+                entries[term.casefold()] = (term, parts[1].strip() if len(parts) > 1 else "")
+        return self.write_terms(entries.values(), group_name, forms)
+
+    def write_terms(self, entries, group: str, forms: Iterable[str] = ()) -> int:
+        self.ensure_group(group)
+        entries = list(entries)
+        chosen = set(forms)
+        variants = [(form, value, group) for term, value in entries if value and chosen
+                    for kind, form in suggested_forms(term).items() if kind in chosen]
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "INSERT INTO terms (term, translation, group_name) VALUES (?,?,?)"
+                " ON CONFLICT(term, group_name) DO UPDATE SET translation = excluded.translation",
+                [(term, value, group) for term, value in entries],
+            )
+            cur = self._conn.executemany(
+                "INSERT OR IGNORE INTO terms (term, translation, group_name) VALUES (?,?,?)", variants)
+            return len(entries) + cur.rowcount
+
+    def conflicts(self, text: str | None = None) -> dict[str, dict[str, str]]:
+        """Case-insensitive overlaps across enabled groups, optionally limited to source hits."""
         with self._lock:
-            for line in lines:
-                line = (line or "").strip().lstrip("\ufeff")
-                if not line or line.startswith("#"):
-                    continue
-                parts = _SPLIT.split(line, maxsplit=1)
-                term = parts[0].strip()
-                translation = parts[1].strip() if len(parts) > 1 else ""
-                if not term:
-                    continue
-                self._conn.execute(
-                    "INSERT INTO terms (term, translation, group_name) VALUES (?,?,?)"
-                    " ON CONFLICT(term, group_name) DO UPDATE SET translation = excluded.translation",
-                    (term, translation, group_name),
-                )
-                added += 1
-            self._conn.commit()
-        return added
+            rows = self._conn.execute(
+                "SELECT term, group_name, translation FROM terms JOIN groups ON groups.name=group_name"
+                " WHERE enabled=1 AND translation<>'' ORDER BY groups.sort, groups.name"
+            ).fetchall()
+        groups = {}
+        for term, name, value in rows:
+            groups.setdefault(term.casefold(), {})[name] = value
+        overlaps = {k: v for k, v in groups.items() if len(v) > 1}
+        if text is None:
+            return overlaps
+        hits = term_hits(text, ((k, k) for k in overlaps))
+        return {term: overlaps[term] for term, _ in hits}
 
     # ------------------------------------------------------------------- read
     def all(self, group: Optional[str] = None) -> list[tuple[str, str]]:
@@ -253,7 +276,9 @@ class GlossaryDB:
     def all_enabled(self) -> list[tuple[str, str]]:
         """Every term whose group is switched on."""
         names = self.enabled_groups()
-        if not names or len(names) == len(self.group_names()):
+        if not names:
+            return []
+        if len(names) == len(self.group_names()):
             return self.all()
         placeholders = ",".join("?" * len(names))
         with self._lock:

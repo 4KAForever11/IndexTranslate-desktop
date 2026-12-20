@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from typing import Iterator
+
+from .proxy_throttle import p95_ms
 
 POLL = 0.1
 
@@ -32,6 +35,7 @@ class RateLimiter:
         self._inflight = 0
         self._served = 0
         self._rejected = 0
+        self._waits: deque[float] = deque(maxlen=512)
 
     # ------------------------------------------------------------------ public
     @contextmanager
@@ -41,20 +45,23 @@ class RateLimiter:
         Yields ``False`` when the caller was cancelled while queued; the caller
         must then return without doing any work.
         """
-        if not self._acquire_slot(cancel_event):
+        started = time.monotonic()
+        sem = self._sem
+        if not self._acquire_slot(cancel_event, sem):
             with self._lock:
                 self._rejected += 1
             yield False
             return
         with self._lock:
             self._inflight += 1
+            self._waits.append(time.monotonic() - started)
         try:
             yield True
         finally:
             with self._lock:
                 self._inflight -= 1
                 self._served += 1
-            self._sem.release()
+            sem.release()
 
     def note_served(self) -> None:
         """Count a request served outside :meth:`acquire` (e.g. a cache hit)."""
@@ -79,12 +86,14 @@ class RateLimiter:
                 "rejected": self._rejected,
                 "max_concurrency": self.max_concurrency,
                 "min_interval": self.min_interval_sec,
+                "queue_wait_p95_ms": p95_ms(self._waits),
+                "queue_samples": len(self._waits),
             }
 
     # ----------------------------------------------------------------- helpers
-    def _acquire_slot(self, cancel_event: threading.Event | None) -> bool:
+    def _acquire_slot(self, cancel_event: threading.Event | None, sem: threading.BoundedSemaphore) -> bool:
         while True:
-            if self._sem.acquire(timeout=POLL):
+            if sem.acquire(timeout=POLL):
                 break
             if cancel_event is not None and cancel_event.is_set():
                 return False
@@ -104,5 +113,5 @@ class RateLimiter:
                 time.sleep(min(wait, POLL))
         finally:
             if not admitted:
-                self._sem.release()
+                sem.release()
         return admitted

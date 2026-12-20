@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+from ..core.i18n import t as tr
+
 import os
 import subprocess
 import tempfile
@@ -37,6 +39,7 @@ from ..core.extensions.catalog import (
     fetch_catalog,
 )
 from ..core.extensions.manager import ExtensionError, download_extension
+from ..core.extensions.preflight import probe_catalog, probe_dependency, probe_directory, verify_package
 from ..core.extensions.runtime import DEFAULT_IDLE_SEC, ExtensionRuntime
 from ..core.extensions.sidecar_client import SidecarError
 from ..core.languages import source_languages, target_languages
@@ -386,7 +389,7 @@ class AsrSetupCard(Card):
     def _client(self):
         client = self._runtime.client("ext-live-asr")
         if client is None:
-            self._probe_label.setText("扩展未启用：先把上面的开关打开。")
+            self._probe_label.setText(tr("extensions.toggle"))
             return None
         return client
 
@@ -505,7 +508,7 @@ class AsrSetupCard(Card):
             )
 
     def _on_probe_failed(self, message: str) -> None:
-        self._probe_label.setText(f"测试失败：{message[:160]}")
+        self._probe_label.setText(tr("extensions.probe", reason=message[:160]))
 
     def shutdown(self) -> None:
         """停掉后台线程；QThread 还在跑时被析构会直接 fail-fast 崩进程。"""
@@ -556,7 +559,7 @@ class ExtensionCard(Card):
         actions = QHBoxLayout()
         actions.setSpacing(10)
         self._switch = SwitchButton()
-        self._switch.setOffText("已停用")
+        self._switch.setOffText(tr("extensions.disabled"))
         self._switch.setOnText("已启用")
         self._switch.setChecked(bool(row["enabled"]))
         self._switch.checkedChanged.connect(self._on_toggled)
@@ -568,7 +571,7 @@ class ExtensionCard(Card):
         self._detail.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         actions.addWidget(self._detail)
 
-        self._test_button = PushButton("测试连接")
+        self._test_button = PushButton(tr("sync.test"))
         self._test_button.clicked.connect(self._on_test)
         actions.addWidget(self._test_button)
 
@@ -600,7 +603,7 @@ class ExtensionCard(Card):
         self._switch.setEnabled(True)
         if not row["enabled"]:
             self._dot.set_color(color["faint"])
-            self._state.setText("已停用")
+            self._state.setText(tr("extensions.disabled"))
             self._detail.setText("停用后不会启动子进程")
             self._test_button.setEnabled(False)
             return
@@ -625,13 +628,13 @@ class ExtensionCard(Card):
 
     def _on_test(self) -> None:
         self._test_button.setEnabled(False)
-        self._detail.setText("正在测试…")
+        self._detail.setText(tr("extensions.testing"))
         ok, message = self._runtime.ping(str(self._row["id"]))
         self._test_button.setEnabled(True)
         if ok:
             self._detail.setText(message)
             InfoBar.success(
-                "扩展可用",
+                tr("extensions.ready"),
                 f"{self._row['name']}：{message}",
                 duration=2600,
                 position=InfoBarPosition.BOTTOM_RIGHT,
@@ -640,7 +643,7 @@ class ExtensionCard(Card):
         else:
             self._detail.setText(message.splitlines()[0][:80])
             InfoBar.error(
-                "扩展不可用",
+                tr("extensions.failed"),
                 message[:300],
                 duration=6000,
                 position=InfoBarPosition.BOTTOM_RIGHT,
@@ -660,6 +663,34 @@ class ExtensionCard(Card):
         self._page.refresh()
 
 
+class PreflightWorker(QThread):
+    report = pyqtSignal(str)
+
+    def __init__(self, runtime, entry=None, parent=None):
+        super().__init__(parent)
+        self.entry = entry
+        self.url = catalog_url()
+        self.root = runtime.manager.root
+        self.items = [] if entry else [item for item in runtime.installed() if item.enabled]
+
+    def run(self):
+        cancelled = self.isInterruptionRequested
+        lines = [probe_directory(self.root)]
+        try:
+            if self.entry:
+                lines.append(self.entry.name + " · " + verify_package(self.entry, cancelled))
+            else:
+                lines.extend(probe_catalog(self.url, cancelled))
+                for item in self.items:
+                    if cancelled():
+                        return
+                    lines.append(f"{item.manifest.name} · {probe_dependency(item)}")
+        except Exception as exc:
+            lines.append(tr("extensions.probe", reason=type(exc).__name__))
+        if not cancelled():
+            self.report.emit("\n".join(lines))
+
+
 class ExtensionsPage(PageWidget):
     """扩展中心页。"""
 
@@ -672,6 +703,7 @@ class ExtensionsPage(PageWidget):
         self._catalog_state = "尚未刷新"
         self._catalog_error = ""
         self._catalog_worker: CatalogWorker | None = None
+        self._preflight_worker: PreflightWorker | None = None
         self._install_worker: CatalogInstallWorker | None = None
         self._catalog_auto = False
         self._update_queue: list[CatalogEntry] = []
@@ -686,13 +718,21 @@ class ExtensionsPage(PageWidget):
         header.setSpacing(12)
         header.addWidget(TitleLabel("扩展中心"))
         header.addStretch(1)
-        self._install_button = PrimaryPushButton(FluentIcon.ADD, "安装扩展")
+        self._probe_button = PushButton(FluentIcon.SYNC, tr("probe.start"))
+        self._probe_button.clicked.connect(self._toggle_probe)
+        header.addWidget(self._probe_button)
+        self._install_button = PrimaryPushButton(FluentIcon.ADD, tr("extensions.install"))
         self._install_button.clicked.connect(self._install)
         header.addWidget(self._install_button)
         self._folder_button = PushButton(FluentIcon.FOLDER, "扩展目录")
         self._folder_button.clicked.connect(self._open_folder)
         header.addWidget(self._folder_button)
         root.addLayout(header)
+        self._probe_result = MutedLabel("", size=12)
+        self._probe_result.setTextFormat(Qt.TextFormat.PlainText)
+        self._probe_result.setWordWrap(True)
+        self._probe_result.hide()
+        root.addWidget(self._probe_result)
 
         subtitle = MutedLabel(
             "PDF 双语对照、本地 OCR 原位贴片、系统音频实时字幕都跑在独立子进程里："
@@ -765,12 +805,14 @@ class ExtensionsPage(PageWidget):
 
         for card in self._cards.values():
             self._list.removeWidget(card)
+            card.hide()
             card.deleteLater()
         self._cards.clear()
         while self._list.count():
             item = self._list.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
                 widget.deleteLater()
 
         self._list.addWidget(self._catalog_block())
@@ -904,6 +946,10 @@ class ExtensionsPage(PageWidget):
             else:
                 button_text = "已是最新"
             row.addStretch(1)
+            verify = PushButton("SHA-256")
+            verify.setToolTip(tr("probe.verify", size=entry.size_text))
+            verify.clicked.connect(lambda _=False, e=entry: self._verify_package(e))
+            row.addWidget(verify)
             if button_text:
                 button = PushButton(button_text)
                 button.setMinimumWidth(120)
@@ -932,6 +978,39 @@ class ExtensionsPage(PageWidget):
         return card
 
     # -------------------------------------------------------------- 在线目录
+    def _toggle_probe(self):
+        if self._preflight_worker:
+            self._preflight_worker.requestInterruption()
+            self._probe_button.setEnabled(False)
+            return
+        self._run_probe()
+
+    def _verify_package(self, entry):
+        if self._preflight_worker:
+            return
+        if MessageBox(entry.name, tr("probe.verify", size=entry.size_text), self.window()).exec():
+            self._run_probe(entry)
+
+    def _run_probe(self, entry=None):
+        worker = PreflightWorker(self._runtime, entry, self)
+        self._preflight_worker = worker
+        self._probe_result.setText(tr("extensions.testing"))
+        self._probe_result.show()
+        self._probe_button.setText(tr("probe.cancel"))
+        worker.report.connect(self._probe_result.setText)
+        worker.finished.connect(self._probe_finished)
+        worker.start()
+
+    def _probe_finished(self):
+        worker = self._preflight_worker
+        if not self._probe_button.isEnabled():
+            self._probe_result.hide()
+        self._probe_button.setEnabled(True)
+        self._probe_button.setText(tr("probe.start"))
+        self._preflight_worker = None
+        if worker:
+            worker.deleteLater()
+
     def _edit_catalog_url(self) -> None:
         from PyQt6.QtWidgets import QInputDialog
 
@@ -1157,6 +1236,9 @@ class ExtensionsPage(PageWidget):
         settings.save()
 
     def shutdown(self) -> None:
+        if self._preflight_worker:
+            self._preflight_worker.requestInterruption()
+            self._preflight_worker.wait()
         card = getattr(self, "_asr_card", None)
         if card is not None:
             card.shutdown()

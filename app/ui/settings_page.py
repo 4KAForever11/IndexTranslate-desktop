@@ -5,6 +5,8 @@ Version info, the official channel and the self-updater live on the 关于 page.
 
 from __future__ import annotations
 
+from ..core.i18n import t as tr
+
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import (
@@ -76,7 +78,7 @@ class SettingsPage(PageWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 20, 24, 12)
         outer.setSpacing(10)
-        outer.addWidget(TitleLabel("设置"))
+        outer.addWidget(TitleLabel(tr("nav.settings")))
 
         scroll = SmoothScrollArea()
         scroll.setWidgetResizable(True)
@@ -118,14 +120,16 @@ class SettingsPage(PageWidget):
         text.setSpacing(1)
         text.addWidget(_title_label(title))
         if subtitle:
-            text.addWidget(MutedLabel(subtitle, size=11))
+            hint = MutedLabel(subtitle, size=11)
+            hint.setWordWrap(True)
+            text.addWidget(hint)
         row.addLayout(text, 1)
         control.setMinimumWidth(220)
         row.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(row)
 
     def _build_service_card(self) -> Card:
-        card, body = self._card("翻译服务")
+        card, body = self._card(tr("settings.service"))
         body.addWidget(
             MutedLabel("免费公网接口，无需 API Key；如接口调整，可在这里修改地址。", size=11)
         )
@@ -141,12 +145,12 @@ class SettingsPage(PageWidget):
         self.api_reset_button.setFixedHeight(34)
         api_row.addWidget(self.api_edit, 1)
         api_row.addWidget(self.api_reset_button)
-        body.addWidget(_title_label("接口地址"))
+        body.addWidget(_title_label(tr("settings.api")))
         body.addLayout(api_row)
 
         self.model_combo = ComboBox()
         self.model_combo.setMinimumWidth(260)
-        self._row(body, "模型", "35B 质量最好，2B 响应最快", self.model_combo)
+        self._row(body, tr("settings.model"), tr("settings.modelHint"), self.model_combo)
         for model_id, label in MODELS:
             self.model_combo.addItem(label, userData=model_id)
 
@@ -154,7 +158,7 @@ class SettingsPage(PageWidget):
         self.timeout_spin.setRange(10, 300)
         self.timeout_spin.setSuffix(" 秒")
         self.timeout_spin.setMinimumWidth(160)
-        self._row(body, "请求超时", "长文本或服务拥塞时可调大", self.timeout_spin)
+        self._row(body, tr("settings.timeout"), tr("settings.timeoutHint"), self.timeout_spin)
 
         self.api_edit.editingFinished.connect(self._save_api_base)
         self.api_reset_button.clicked.connect(self._reset_api_base)
@@ -165,21 +169,21 @@ class SettingsPage(PageWidget):
         return card
 
     def _build_behaviour_card(self) -> Card:
-        card, body = self._card("翻译选项")
+        card, body = self._card(tr("settings.options"))
 
         self.stream_switch = SwitchButton()
-        self._row(body, "流式输出", "边生成边显示，长文本体感更快", self.stream_switch)
+        self._row(body, tr("settings.stream"), tr("settings.streamHint"), self.stream_switch)
 
         self.glossary_switch = SwitchButton()
-        self._row(body, "启用术语表", "把术语表作为硬性要求附加到每次翻译", self.glossary_switch)
+        self._row(body, tr("settings.glossary"), tr("settings.glossaryHint"), self.glossary_switch)
 
         self.keep_spin = SpinBox()
         self.keep_spin.setRange(0, 5000)
         self.keep_spin.setSuffix(" 条")
         self.keep_spin.setMinimumWidth(160)
-        self._row(body, "历史保留条数", "0 表示不自动清理", self.keep_spin)
+        self._row(body, tr("settings.history"), tr("settings.historyHint"), self.keep_spin)
 
-        body.addWidget(_title_label("默认指令"))
+        body.addWidget(_title_label(tr("settings.instruction")))
         self.instruction_edit = LineEdit()
         self.instruction_edit.setPlaceholderText("例如：保持简洁；面向开发者；保留 Markdown 结构")
         self.instruction_edit.setClearButtonEnabled(True)
@@ -199,7 +203,7 @@ class SettingsPage(PageWidget):
 
     def _build_core_card(self) -> Card:
         """翻译底座的用户可调项：缓存 / 限流 / 自动降级。"""
-        card, body = self._card("翻译底座")
+        card, body = self._card(tr("settings.core"))
         intro = MutedLabel(
             "主窗口、划词浮窗、框选截屏和批量队列共用同一条管道："
             "同样的原文第二次出现会直接命中缓存，限流保证不会把免费接口打爆，"
@@ -210,7 +214,7 @@ class SettingsPage(PageWidget):
         body.addWidget(intro)
 
         self.core_cache_switch = SwitchButton()
-        self._row(body, "结果缓存", "相同原文与参数直接复用译文，不占网络", self.core_cache_switch)
+        self._row(body, tr("settings.cache"), tr("settings.cacheHint"), self.core_cache_switch)
 
         self.core_ttl_spin = SpinBox()
         self.core_ttl_spin.setRange(1, 90)
@@ -258,22 +262,22 @@ class SettingsPage(PageWidget):
         return card
 
     def _build_appearance_card(self) -> Card:
-        card, body = self._card("外观")
+        card, body = self._card(tr("settings.appearance"))
         self.theme_combo = ComboBox()
         self.theme_combo.setMinimumWidth(220)
         for value, label in THEMES:
             self.theme_combo.addItem(label, userData=value)
-        self._row(body, "主题", "跟随系统时会随 Windows 深浅色切换", self.theme_combo)
+        self._row(body, tr("settings.theme"), tr("settings.themeHint"), self.theme_combo)
         self.theme_combo.currentIndexChanged.connect(self._on_theme_changed)
 
         self.mica_switch = SwitchButton()
-        self.mica_switch.setOnText("开")
-        self.mica_switch.setOffText("关")
+        self.mica_switch.setOnText(tr("settings.on"))
+        self.mica_switch.setOffText(tr("settings.off"))
         self.mica_switch.setMinimumWidth(220)
         self._row(
             body,
-            "云母背景（Mica）",
-            "Windows 11 上给窗口加半透明材质；Windows 10 会自动忽略",
+            tr("settings.mica"),
+            tr("settings.micaHint"),
             self.mica_switch,
         )
         self.mica_switch.checkedChanged.connect(self._on_mica_toggled)
@@ -284,15 +288,15 @@ class SettingsPage(PageWidget):
             self.language_combo.addItem(label, userData=code)
         self._row(
             body,
-            "界面语言",
-            "只影响导航与主要按钮文案，错误提示保持中文",
+            tr("appearance.language"),
+            tr("settings.languageHint"),
             self.language_combo,
         )
         self.language_combo.currentIndexChanged.connect(self._on_language_changed)
         return card
 
     def _build_sync_card(self) -> Card:
-        card, body = self._card("跨设备同步")
+        card, body = self._card(tr("settings.sync"))
         body.addWidget(
             MutedLabel(
                 "只同步术语、风格预设与偏好；译文缓存和批量任务留在本机，避免把绝对路径带到另一台电脑。",
@@ -324,8 +328,8 @@ class SettingsPage(PageWidget):
         )
 
         self.sync_auto_switch = SwitchButton()
-        self.sync_auto_switch.setOnText("开")
-        self.sync_auto_switch.setOffText("关")
+        self.sync_auto_switch.setOnText(tr("settings.on"))
+        self.sync_auto_switch.setOffText(tr("settings.off"))
         self.sync_auto_switch.setMinimumWidth(220)
         self._row(body, "启动时自动同步", "启动后台拉取一次并回推本地改动", self.sync_auto_switch)
         self.sync_auto_switch.checkedChanged.connect(
@@ -334,13 +338,14 @@ class SettingsPage(PageWidget):
 
         actions = QHBoxLayout()
         actions.setSpacing(8)
-        self.sync_test_button = PushButton("测试连接")
+        self.sync_test_button = PushButton(tr("sync.test"))
         self.sync_now_button = PrimaryPushButton("立即同步")
         self.sync_test_button.setFixedHeight(34)
         self.sync_now_button.setFixedHeight(34)
         self.sync_test_button.clicked.connect(self._test_sync)
         self.sync_now_button.clicked.connect(self._sync_now)
         self.sync_state = MutedLabel("尚未同步", size=11)
+        self.sync_state.setWordWrap(True)
         actions.addWidget(self.sync_test_button)
         actions.addWidget(self.sync_now_button)
         actions.addWidget(self.sync_state, 1)
@@ -348,7 +353,7 @@ class SettingsPage(PageWidget):
         return card
 
     def _build_system_card(self) -> Card:
-        card, body = self._card("系统集成")
+        card, body = self._card(tr("settings.system"))
         body.addWidget(
             MutedLabel(
                 "常驻托盘后，关掉窗口本地代理也不会断，全局快捷键随时可用。",
@@ -375,7 +380,7 @@ class SettingsPage(PageWidget):
         self.autostart_proxy_switch = SwitchButton()
         self._row(
             body,
-            "启动时自动开启本地代理",
+            tr("settings.proxyAuto"),
             "让沉浸式翻译等外部工具随时可用，无需手动点「启动」",
             self.autostart_proxy_switch,
         )
@@ -389,10 +394,13 @@ class SettingsPage(PageWidget):
         self.autostart_switch.checkedChanged.connect(self._on_autostart_toggled)
 
         self.popup_switch = SwitchButton()
+        self.process_switch = SwitchButton()
+        self._row(body, i18n.t("source.title"), i18n.t("source.detail"), self.process_switch)
+        self.process_switch.checkedChanged.connect(lambda value: self._save("show_source_process", bool(value)))
         self._row(
             body,
-            "全局划词浮窗",
-            "在任意程序里选中文字，按快捷键即可在鼠标旁弹出译文",
+            tr("hotkey.popup"),
+            tr("hotkey.detail"),
             self.popup_switch,
         )
 
@@ -402,10 +410,10 @@ class SettingsPage(PageWidget):
         self.hotkey_edit.setPlaceholderText("例如 Ctrl+Alt+T")
         self.hotkey_edit.setClearButtonEnabled(True)
         self.hotkey_edit.setFixedHeight(34)
-        self.hotkey_apply = PushButton("应用快捷键")
+        self.hotkey_apply = PushButton(tr("hotkey.apply"))
         self.hotkey_apply.setMinimumWidth(112)
         self.hotkey_apply.setFixedHeight(34)
-        hotkey_row.addWidget(_title_label("划词快捷键"))
+        hotkey_row.addWidget(_title_label(tr("hotkey.select")))
         hotkey_row.addWidget(self.hotkey_edit, 1)
         hotkey_row.addWidget(self.hotkey_apply)
         body.addLayout(hotkey_row)
@@ -423,10 +431,10 @@ class SettingsPage(PageWidget):
         self.shot_hotkey_edit.setPlaceholderText("例如 Ctrl+Alt+S")
         self.shot_hotkey_edit.setClearButtonEnabled(True)
         self.shot_hotkey_edit.setFixedHeight(34)
-        self.shot_hotkey_apply = PushButton("应用快捷键")
+        self.shot_hotkey_apply = PushButton(tr("hotkey.apply"))
         self.shot_hotkey_apply.setMinimumWidth(112)
         self.shot_hotkey_apply.setFixedHeight(34)
-        shot_row.addWidget(_title_label("截屏快捷键"))
+        shot_row.addWidget(_title_label(tr("hotkey.capture")))
         shot_row.addWidget(self.shot_hotkey_edit, 1)
         shot_row.addWidget(self.shot_hotkey_apply)
         body.addLayout(shot_row)
@@ -465,10 +473,10 @@ class SettingsPage(PageWidget):
         self.replace_hotkey_edit.setPlaceholderText("例如 Ctrl+Alt+R")
         self.replace_hotkey_edit.setClearButtonEnabled(True)
         self.replace_hotkey_edit.setFixedHeight(34)
-        self.replace_hotkey_apply = PushButton("应用快捷键")
+        self.replace_hotkey_apply = PushButton(tr("hotkey.apply"))
         self.replace_hotkey_apply.setMinimumWidth(112)
         self.replace_hotkey_apply.setFixedHeight(34)
-        replace_row.addWidget(_title_label("替换快捷键"))
+        replace_row.addWidget(_title_label(tr("hotkey.replace")))
         replace_row.addWidget(self.replace_hotkey_edit, 1)
         replace_row.addWidget(self.replace_hotkey_apply)
         body.addLayout(replace_row)
@@ -491,8 +499,8 @@ class SettingsPage(PageWidget):
         sequence = self.replace_hotkey_edit.text().strip()
         if not sequence:
             InfoBar.warning(
-                title="快捷键不能为空",
-                content="例如 Ctrl+Alt+R。",
+                title=tr("hotkey.empty"),
+                content="Ctrl+Alt+R",
                 duration=3000,
                 position=InfoBarPosition.TOP_RIGHT,
                 parent=self,
@@ -504,7 +512,7 @@ class SettingsPage(PageWidget):
     def report_replace_hotkey(self, ok: bool, detail: str) -> None:
         if ok:
             self.replace_hotkey_edit.setText(detail)
-            self.replace_hotkey_state.setText(f"已生效：{detail}")
+            self.replace_hotkey_state.setText(tr("hotkey.active", detail=detail))
         else:
             self.replace_hotkey_state.setText(detail)
 
@@ -516,8 +524,8 @@ class SettingsPage(PageWidget):
         sequence = self.hotkey_edit.text().strip()
         if not sequence:
             InfoBar.warning(
-                title="快捷键不能为空",
-                content="例如 Ctrl+Alt+T。",
+                title=tr("hotkey.empty"),
+                content="Ctrl+Alt+T",
                 duration=3000,
                 position=InfoBarPosition.TOP_RIGHT,
                 parent=self,
@@ -530,7 +538,7 @@ class SettingsPage(PageWidget):
         """MainWindow 注册完成后回写状态，避免界面显示"已生效"其实没注册上。"""
         if ok:
             self.hotkey_edit.setText(detail)
-            self.hotkey_state.setText(f"已生效：{detail}")
+            self.hotkey_state.setText(tr("hotkey.active", detail=detail))
         else:
             self.hotkey_state.setText(detail)
 
@@ -538,8 +546,8 @@ class SettingsPage(PageWidget):
         sequence = self.shot_hotkey_edit.text().strip()
         if not sequence:
             InfoBar.warning(
-                title="快捷键不能为空",
-                content="例如 Ctrl+Alt+S。",
+                title=tr("hotkey.empty"),
+                content="Ctrl+Alt+S",
                 duration=3000,
                 position=InfoBarPosition.TOP_RIGHT,
                 parent=self,
@@ -551,15 +559,15 @@ class SettingsPage(PageWidget):
     def report_shot_hotkey(self, ok: bool, detail: str) -> None:
         if ok:
             self.shot_hotkey_edit.setText(detail)
-            self.shot_hotkey_state.setText(f"已生效：{detail}")
+            self.shot_hotkey_state.setText(tr("hotkey.active", detail=detail))
         else:
             self.shot_hotkey_state.setText(detail)
 
     def _build_proxy_card(self) -> Card:
-        card, body = self._card("本地代理（供沉浸式翻译等工具使用）")
+        card, body = self._card(tr("proxy.title"))
         body.addWidget(
             MutedLabel(
-                "开启后，把其他翻译工具的 OpenAI 接口地址设为下面的地址即可复用本应用的服务。",
+                tr("proxy.desc"),
                 size=11,
             )
         )
@@ -569,9 +577,9 @@ class SettingsPage(PageWidget):
         self.port_spin = SpinBox()
         self.port_spin.setRange(1024, 65535)
         self.port_spin.setMinimumWidth(140)
-        self.proxy_button = PrimaryPushButton("启动")
+        self.proxy_button = PrimaryPushButton(tr("proxy.start"))
         self.proxy_button.setMinimumWidth(96)
-        port_row.addWidget(_title_label("端口"))
+        port_row.addWidget(_title_label(tr("proxy.port")))
         port_row.addWidget(self.port_spin)
         port_row.addStretch(1)
         port_row.addWidget(self.proxy_button)
@@ -581,15 +589,16 @@ class SettingsPage(PageWidget):
         url_row.setSpacing(8)
         self.proxy_url_edit = LineEdit()
         self.proxy_url_edit.setReadOnly(True)
-        self.proxy_url_edit.setPlaceholderText("未启动")
-        self.proxy_copy_button = PushButton("复制地址")
+        self.proxy_url_edit.setPlaceholderText(tr("proxy.idle"))
+        self.proxy_copy_button = PushButton(tr("proxy.copy"))
         self.proxy_copy_button.setMinimumWidth(104)
         self.proxy_copy_button.setEnabled(False)
         url_row.addWidget(self.proxy_url_edit, 1)
         url_row.addWidget(self.proxy_copy_button)
         body.addLayout(url_row)
 
-        self.proxy_state = MutedLabel("未启动", size=11)
+        self.proxy_state = MutedLabel(tr("proxy.idle"), size=11)
+        self.proxy_state.setWordWrap(True)
         body.addWidget(self.proxy_state)
 
         self.port_spin.valueChanged.connect(self._on_port_changed)
@@ -598,7 +607,7 @@ class SettingsPage(PageWidget):
         return card
 
     def _build_proxy_optimize_card(self) -> Card:
-        card, body = self._card("代理优化（限流 · 缓存 · 术语 · 降级）")
+        card, body = self._card(tr("proxy.options"))
         body.addWidget(
             MutedLabel(
                 "沉浸式翻译打开长网页会瞬间发出几十个请求，最容易触发公网限流。"
@@ -610,22 +619,22 @@ class SettingsPage(PageWidget):
         self.concurrency_spin = SpinBox()
         self.concurrency_spin.setRange(1, 32)
         self.concurrency_spin.setMinimumWidth(140)
-        self._row(body, "最大并发", "同时在途的上游请求数，越小越稳", self.concurrency_spin)
+        self._row(body, tr("settings.concurrent"), tr("settings.concurrentHint"), self.concurrency_spin)
 
         self.qps_spin = DoubleSpinBox()
         self.qps_spin.setRange(0.0, 30.0)
         self.qps_spin.setSingleStep(0.5)
         self.qps_spin.setDecimals(1)
         self.qps_spin.setMinimumWidth(140)
-        self._row(body, "每秒请求", "令牌桶速率，0 表示不限速", self.qps_spin)
+        self._row(body, tr("settings.rate"), tr("settings.rateHint"), self.qps_spin)
 
         cache_box = QWidget()
         cache_row = QHBoxLayout(cache_box)
         cache_row.setContentsMargins(0, 0, 0, 0)
         cache_row.setSpacing(10)
         self.cache_switch = SwitchButton()
-        self.cache_switch.setOnText("开")
-        self.cache_switch.setOffText("关")
+        self.cache_switch.setOnText(tr("settings.on"))
+        self.cache_switch.setOffText(tr("settings.off"))
         self.cache_size_spin = SpinBox()
         self.cache_size_spin.setRange(0, 50000)
         self.cache_size_spin.setSingleStep(500)
@@ -639,30 +648,31 @@ class SettingsPage(PageWidget):
         cache_row.addStretch(1)
         self._row(
             body,
-            "结果缓存",
-            "原文与参数都相同时直接命中，网页刷新后再也不打上游",
+            tr("settings.cache"),
+            tr("settings.cacheProxy"),
             cache_box,
         )
         self.cache_state = MutedLabel("缓存未启用", size=11)
+        self.cache_state.setWordWrap(True)
         body.addWidget(self.cache_state)
 
         self.glossary_inject_switch = SwitchButton()
-        self.glossary_inject_switch.setOnText("开")
-        self.glossary_inject_switch.setOffText("关")
+        self.glossary_inject_switch.setOnText(tr("settings.on"))
+        self.glossary_inject_switch.setOffText(tr("settings.off"))
         self._row(
             body,
-            "注入术语表",
-            "命中术语表的词条会自动加进发往模型的提示词",
+            tr("settings.inject"),
+            tr("settings.injectHint"),
             self.glossary_inject_switch,
         )
 
         self.fallback_switch = SwitchButton()
-        self.fallback_switch.setOnText("开")
-        self.fallback_switch.setOffText("关")
+        self.fallback_switch.setOnText(tr("settings.on"))
+        self.fallback_switch.setOffText(tr("settings.off"))
         self._row(
             body,
-            "模型自动降级",
-            "35B 遇到 429 / 5xx / 超时时自动改用 9B，再退到 2B",
+            tr("settings.fallback"),
+            tr("settings.fallbackHint"),
             self.fallback_switch,
         )
 
@@ -670,7 +680,7 @@ class SettingsPage(PageWidget):
         self.fallback_base_edit.setPlaceholderText("http://127.0.0.1:11434/v1")
         self._row(
             body,
-            "备用端点",
+            tr("settings.endpoint"),
             "留空则只走内置降级；可填 Ollama / 硅基流动 / DeepSeek 的接口地址",
             self.fallback_base_edit,
         )
@@ -726,6 +736,7 @@ class SettingsPage(PageWidget):
         self.autostart_switch.setChecked(autostart_enabled())
         self.autostart_proxy_switch.setChecked(bool(settings.get("autostart_proxy", True)))
         self.popup_switch.setChecked(bool(settings.get("popup_enabled", True)))
+        self.process_switch.setChecked(bool(settings.get("show_source_process", False)))
         self.hotkey_edit.setText(str(settings.get("popup_hotkey", "Ctrl+Alt+T") or ""))
         self.shot_hotkey_edit.setText(str(settings.get("shot_hotkey", "Ctrl+Alt+S") or ""))
         self._select_data(self.capture_target_combo, settings.get("capture_target", "main"))
@@ -865,6 +876,13 @@ class SettingsPage(PageWidget):
             parent=self,
         )
 
+    def _confirm_conflicts(self, report: str) -> bool:
+        from qfluentwidgets import MessageBox
+        dialog = MessageBox("同步冲突", report + "\n\n继续将按上面的规则合并并上传。", self.window())
+        dialog.yesButton.setText("继续合并")
+        dialog.cancelButton.setText("取消")
+        return bool(dialog.exec())
+
     def _sync_now(self) -> None:
         if self._sync_service is None or self._busy_sync:
             return
@@ -876,7 +894,8 @@ class SettingsPage(PageWidget):
         self.sync_now_button.setEnabled(False)
         self.sync_state.setText("正在同步…")
         try:
-            result = self._sync_service.sync_now()
+            result = self._sync_service.sync_now(confirm=self._confirm_conflicts)
+            self.sync_state.setToolTip(result.conflicts)
         finally:
             self._busy_sync = False
             self.sync_now_button.setEnabled(True)
@@ -896,7 +915,7 @@ class SettingsPage(PageWidget):
         self._save("proxy_port", int(value))
         if self._proxy_manager.running:
             self._proxy_manager.stop()
-            self.proxy_state.setText("端口已修改，代理已停止，请重新启动。")
+            self.proxy_state.setText(tr("proxy.changed"))
 
     def _toggle_proxy(self) -> None:
         if self._proxy_manager.running:
@@ -907,8 +926,8 @@ class SettingsPage(PageWidget):
             return  # 失败提示由 failed 信号统一给出
 
         InfoBar.success(
-            title="代理已启动",
-            content="把其他工具的接口地址设为上方地址即可。",
+            title=tr("proxy.started"),
+            content=tr("proxy.hint"),
             duration=3000,
             position=InfoBarPosition.TOP_RIGHT,
             parent=self,
@@ -916,21 +935,21 @@ class SettingsPage(PageWidget):
 
     # --------------------------------------------------------- proxy feedback
     def _on_proxy_started(self, url: str) -> None:
-        self.proxy_button.setText("停止")
+        self.proxy_button.setText(tr("proxy.stop"))
         self.proxy_url_edit.setText(url)
         self.proxy_copy_button.setEnabled(True)
-        self.proxy_state.setText("运行中：仅监听本机 127.0.0.1，已在请求中固定关闭思考模式。")
+        self.proxy_state.setText(tr("proxy.running"))
 
     def _on_proxy_stopped(self) -> None:
-        self.proxy_button.setText("启动")
+        self.proxy_button.setText(tr("proxy.start"))
         self.proxy_url_edit.clear()
         self.proxy_copy_button.setEnabled(False)
-        self.proxy_state.setText("未启动")
+        self.proxy_state.setText(tr("proxy.idle"))
 
     def _on_proxy_failed(self, message: str) -> None:
-        self.proxy_state.setText(f"启动失败：{message}")
+        self.proxy_state.setText(message)
         InfoBar.error(
-            title="代理启动失败",
+            title=tr("proxy.failed"),
             content=message,
             duration=5000,
             position=InfoBarPosition.TOP_RIGHT,
@@ -994,7 +1013,8 @@ class SettingsPage(PageWidget):
         rejected = int(gate.get("rejected", 0) or 0)
         self.cache_state.setText(
             f"缓存 {entries} 条 · 命中 {hits}/{lookups}（{rate:.0f}%） · "
-            f"已处理 {served} 个请求 · 排队超时 {rejected} 次"
+            f"已处理 {served} 个请求 · 排队超时 {rejected} 次 · "
+            + tr("rate.wait", ms=round(gate.get("queue_wait_p95_ms", 0)))
         )
 
     def _on_autostart_toggled(self, checked: bool) -> None:

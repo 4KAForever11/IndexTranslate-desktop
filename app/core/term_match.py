@@ -20,6 +20,20 @@ from typing import Iterable, Sequence
 MAX_TERMS = 40
 
 
+def suggested_forms(term: str) -> dict[str, str]:
+    """Conservative, opt-in suggestions for regular English words."""
+    if not re.fullmatch(r"[A-Za-z]{2,}", term) or term.isupper():
+        return {}
+    word = term.lower()
+    if re.search(r"[^aeiou]y$", word):
+        plural, past = term[:-1] + "ies", term[:-1] + "ied"
+    else:
+        plural = term + ("es" if word.endswith(("s", "x", "z", "ch", "sh")) else "s")
+        double = re.fullmatch(r"[^aeiou]*[aeiou][bdgmnprt]", word)
+        past = term + ("d" if word.endswith("e") else (term[-1] if double else "") + "ed")
+    return {"plural": plural, "past": past}
+
+
 def is_ascii_term(term: str) -> bool:
     return bool(term) and all(ord(char) < 128 for char in term)
 

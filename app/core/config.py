@@ -16,7 +16,8 @@ from typing import Any
 APP_NAME = "IndexTranslate desktop"
 APP_PROJECT = "IndexTranslate-desktop"
 APP_SLUG = "IndexTranslate"
-VERSION = "2.5.1"
+VERSION = "2.6.0"
+BUILD_ID = 0  # Increment before rebuilding the same version; reset on version bump.
 
 API_BASE = "https://index-translate.bilibili.com/v1"
 SERVICE_HOME = "https://index-translate.bilibili.com/site/home.html"
@@ -146,6 +147,7 @@ DEFAULTS: dict[str, Any] = {
     "silent_autostart": True,    # 开机自启时静默进托盘（--minimized / --silent）
     "always_on_top": False,     # 窗口置顶
     "clipboard_watch": False,   # 剪贴板实时监听
+    "show_source_process": False,
     # 风格预设（空列表 = 使用 app/core/styles.py 里的内置预设）
     "styles": [],
     "active_style": "plain",

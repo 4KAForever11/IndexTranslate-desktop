@@ -36,6 +36,8 @@ from .models import (
     TranslateRequest,
 )
 from .rate_limiter import RateLimiter
+from .proxy_throttle import ModelCooldowns
+from .i18n import t as tr
 
 #: Model walk used when the primary model answers 429/5xx.
 DEFAULT_FALLBACK_MODELS = ("Index-Translate-9B", "Index-Translate-2B")
@@ -54,6 +56,7 @@ class TranslationPipeline:
         self.glossary = glossary_db
         self.cache = cache_db
         self.limiter = rate_limiter or RateLimiter()
+        self.cooldowns = ModelCooldowns()
         self.fallback_chain: list[tuple[str, str]] = list(fallback_chain or [])
         self.cache_enabled = True
         self.cache_ttl_days = 7.0
@@ -193,13 +196,21 @@ class TranslationPipeline:
         parts: list[str] = []
         last_error: EngineError | None = None
 
-        for index, (engine, model) in enumerate(candidates):
+        waits = []
+        for engine, model in candidates:
             if cancel.is_set():
                 return
+            endpoint = str(req.extra.get("api_base") or getattr(engine, "base_url", "") or engine.engine_id).rstrip("/")
+            if wait := self.cooldowns.remaining(endpoint, model):
+                waits.append(wait)
+                continue
             attempt_req = req if model == req.model else replace(req, model=model)
             with self.limiter.acquire(cancel) as admitted:
-                if not admitted:
+                if not admitted or cancel.is_set():
                     return
+                if wait := self.cooldowns.remaining(endpoint, model):
+                    waits.append(wait)
+                    continue
                 try:
                     for chunk in engine.translate_stream(attempt_req, terms, cancel):  # type: ignore[attr-defined]
                         if chunk.delta:
@@ -214,9 +225,9 @@ class TranslationPipeline:
                         )
                 except RetryableEngineError as exc:
                     last_error = exc
-                    partial = "".join(parts).strip()
-                    is_last = index >= len(candidates) - 1
-                    if partial or is_last:
+                    if exc.status_code == 429:
+                        self.cooldowns.block(endpoint, model)
+                    if parts:
                         raise
                     continue
                 # Completed normally: remember the answer for next time.
@@ -226,7 +237,9 @@ class TranslationPipeline:
                         cache.set(cache_key, "".join(parts), engine.engine_id, model)  # type: ignore[attr-defined]
                 return
 
-        raise last_error or EngineError("翻译请求失败，请稍后重试。")
+        if last_error:
+            raise last_error
+        raise RetryableEngineError(tr("rate.cooldown", seconds=min(waits)), 429)
 
 
 # --------------------------------------------------------------- module singleton

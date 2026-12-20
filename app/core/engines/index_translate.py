@@ -190,7 +190,7 @@ class IndexTranslateEngine(BaseEngine):
                 last_error = exc
                 if cancel.is_set():
                     return
-                if emitted or not isinstance(exc, RetryableEngineError) or attempt == 1:
+                if emitted or exc.status_code == 429 or not isinstance(exc, RetryableEngineError) or attempt == 1:
                     raise
             except Exception as exc:  # httpx transport errors and anything unexpected
                 if cancel.is_set():

@@ -88,7 +88,11 @@ class HistoryRow(Card):
             meta += f" · {model}"
         if entry.elapsed_ms:
             meta += f" · {entry.elapsed_ms / 1000:.1f}s"
+        if entry.source_process:
+            meta += f" · {entry.source_process}"
         meta_label = MutedLabel(meta, size=11)
+        meta_label.setToolTip(meta)
+        meta_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         text_box.addWidget(meta_label)
         layout.addLayout(text_box, 1)
 

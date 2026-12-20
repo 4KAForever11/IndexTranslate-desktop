@@ -43,6 +43,7 @@ class HistoryEntry:
     result_text: str
     image_thumb: Optional[bytes]
     elapsed_ms: int
+    source_process: str = ""
 
     @property
     def when(self) -> str:
@@ -72,6 +73,8 @@ class HistoryDB:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.executescript(SCHEMA)
+            if "source_process" not in {row[1] for row in self._conn.execute("PRAGMA table_info(history)")}:
+                self._conn.execute("ALTER TABLE history ADD COLUMN source_process TEXT NOT NULL DEFAULT ''")
             self._conn.commit()
 
     def _connect(self) -> sqlite3.Connection:
@@ -106,14 +109,15 @@ class HistoryDB:
         model: str = "",
         image_thumb: Optional[bytes] = None,
         elapsed_ms: int = 0,
+        source_process: str = "",
         keep: int = 0,
     ) -> int:
         ts = datetime.now().isoformat(timespec="seconds")
         with self._lock:
             cursor = self._conn.execute(
                 "INSERT INTO history (ts, kind, source_lang, target_lang, model,"
-                " source_text, result_text, image_thumb, elapsed_ms)"
-                " VALUES (?,?,?,?,?,?,?,?,?)",
+                " source_text, result_text, image_thumb, elapsed_ms, source_process)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (
                     ts,
                     kind,
@@ -124,6 +128,7 @@ class HistoryDB:
                     result_text,
                     sqlite3.Binary(image_thumb) if image_thumb else None,
                     int(elapsed_ms),
+                    source_process,
                 ),
             )
             self._conn.commit()
@@ -164,8 +169,8 @@ class HistoryDB:
         params: list[object] = []
         if keyword:
             like = f"%{keyword}%"
-            sql += " WHERE source_text LIKE ? OR result_text LIKE ?"
-            params.extend([like, like])
+            sql += " WHERE source_text LIKE ? OR result_text LIKE ? OR source_process LIKE ?"
+            params.extend([like, like, like])
         sql += " ORDER BY id DESC LIMIT ? OFFSET ?"
         params.extend([int(limit), int(offset)])
         with self._lock:
@@ -178,8 +183,8 @@ class HistoryDB:
         params: list[object] = []
         if keyword:
             like = f"%{keyword}%"
-            sql += " WHERE source_text LIKE ? OR result_text LIKE ?"
-            params.extend([like, like])
+            sql += " WHERE source_text LIKE ? OR result_text LIKE ? OR source_process LIKE ?"
+            params.extend([like, like, like])
         with self._lock:
             row = self._conn.execute(sql, params).fetchone()
         return int(row[0]) if row else 0
@@ -203,4 +208,5 @@ class HistoryDB:
             result_text=str(row["result_text"]),
             image_thumb=bytes(thumb) if thumb else None,
             elapsed_ms=int(row["elapsed_ms"]),
+            source_process=row["source_process"],
         )

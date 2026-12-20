@@ -10,8 +10,35 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
+from math import ceil
 from contextlib import contextmanager
 from typing import Iterator
+
+
+class ModelCooldowns:
+    """A 429 only affects the endpoint and model that returned it."""
+
+    def __init__(self, seconds: float = 30.0) -> None:
+        self.seconds = seconds
+        self._until: dict[tuple[str, str], float] = {}
+        self._lock = threading.Lock()
+
+    def block(self, endpoint: str, model: str) -> None:
+        with self._lock:
+            now = time.monotonic()
+            self._until = {key: end for key, end in self._until.items() if end > now}
+            self._until[endpoint, model] = now + self.seconds
+
+    def remaining(self, endpoint: str, model: str) -> int:
+        with self._lock:
+            return max(0, ceil(self._until.get((endpoint, model), 0) - time.monotonic()))
+
+
+def p95_ms(samples: deque[float]) -> float:
+    if not samples:
+        return 0.0
+    return round(1000 * sorted(samples)[ceil(len(samples) * .95) - 1], 2)
 
 
 class TokenBucket:
@@ -77,6 +104,7 @@ class RequestGate:
         self._inflight = 0
         self._served = 0
         self._rejected = 0
+        self._waits: deque[float] = deque(maxlen=512)
 
     # ------------------------------------------------------------------ stats
     def stats(self) -> dict[str, float]:
@@ -87,6 +115,8 @@ class RequestGate:
                 "rejected": self._rejected,
                 "max_concurrency": self.max_concurrency,
                 "qps": self.qps,
+                "queue_wait_p95_ms": p95_ms(self._waits),
+                "queue_samples": len(self._waits),
             }
 
     def note_served(self) -> None:
@@ -113,6 +143,7 @@ class RequestGate:
                 return
             with self._lock:
                 self._inflight += 1
+                self._waits.append(time.monotonic() - started)
                 self._served += 1
             try:
                 yield True

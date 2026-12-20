@@ -116,8 +116,8 @@ class ImageTests(unittest.TestCase):
             server = _QuietThreadingHTTPServer(("127.0.0.1", 0), _Handler)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
-            self.addCleanup(server.shutdown)
             self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
 
             url = f"http://127.0.0.1:{server.server_port}/remote.png"
             payload = fetch_remote_image(url)
@@ -301,6 +301,35 @@ class ProxyTests(unittest.TestCase):
         self.addCleanup(upstream.server_close)
         self.addCleanup(upstream.shutdown)
         return upstream
+
+    def test_proxy_cooldown_before_admission(self):
+        import httpx
+
+        class Limited(BaseHTTPRequestHandler):
+            calls = 0
+
+            def do_POST(self):
+                Limited.calls += 1
+                self.send_response(429)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = self._start(Limited)
+        proxy = ProxyServer(port=0, api_base=f"http://127.0.0.1:{server.server_port}/v1",
+                            policy={"fallback_enabled": False, "cache_enabled": False})
+        proxy.start()
+        self.addCleanup(proxy.stop)
+        with httpx.Client(trust_env=False) as client:
+            for model in ("A", "A", "B"):
+                result = client.post(proxy.url + "/chat/completions", json={"model": model})
+                self.assertEqual(result.status_code, 429)
+            stats = client.get(proxy.url + "/stats").json()
+        self.assertEqual(Limited.calls, 2)
+        self.assertEqual(stats["gate"]["queue_samples"], 2)
+        self.assertIn("queue_wait_p95_ms", stats["gate"])
+        self.assertIn("hit_rate", stats["cache"])
 
     def test_proxy_relays_stream_and_models(self) -> None:
         import httpx

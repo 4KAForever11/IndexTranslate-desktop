@@ -150,7 +150,7 @@ class ProxyCache:
                 return 0
         return removed
 
-    def stats(self) -> dict[str, int]:
+    def stats(self) -> dict[str, int | float]:
         with self._lock:
             try:
                 row = self._conn.execute(
@@ -163,5 +163,6 @@ class ProxyCache:
                 "entries": entries,
                 "lookups": self._hits + self._misses,
                 "hits": self._hits,
+                "hit_rate": self._hits / max(1, self._hits + self._misses),
                 "hit_total": hit_total,
             }

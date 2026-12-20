@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from ..core.i18n import t as tr
+
 import sys
 from pathlib import Path
 from typing import Any
@@ -71,7 +73,7 @@ class UpdateCheckWorker(QThread):
             self.failed.emit(str(exc))
             return
         except Exception as exc:  # noqa: BLE001
-            self.failed.emit(f"检查更新失败：{exc}")
+            self.failed.emit(f"{tr('update.checkFailed')}: {exc}")
             return
         self.checked.emit(status)
 
@@ -94,7 +96,7 @@ class UpdateDownloadWorker(QThread):
 
     def run(self) -> None:  # noqa: D102
         if self._asset is None:
-            self.failed.emit("这个版本没有可用的安装包（发布页里缺少 zip / exe）。")
+            self.failed.emit(tr("update.noPackage"))
             return
 
         def progress(done: int, total: int) -> None:
@@ -108,7 +110,7 @@ class UpdateDownloadWorker(QThread):
             self.failed.emit(str(exc))
             return
         except Exception as exc:  # noqa: BLE001
-            self.failed.emit(f"下载更新失败：{exc}")
+            self.failed.emit(f"{tr('update.downloadFailed')}: {exc}")
             return
         self.ready.emit(path, self._release)
 

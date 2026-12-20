@@ -243,6 +243,14 @@ class BatchJobDB:
             )
             self._conn.commit()
 
+    def apply_review(self, job_id: str, changes: dict[int, str]) -> None:
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "UPDATE batch_units SET translated_text=?, status='done', error_msg='', warn=''"
+                " WHERE job_id=? AND unit_index=? AND image_path IS NOT NULL",
+                [(text, job_id, index) for index, text in changes.items()],
+            )
+
     def units(self, job_id: str) -> list[TranslationUnit]:
         with self._lock:
             rows = self._conn.execute(

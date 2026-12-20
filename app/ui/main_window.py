@@ -41,7 +41,7 @@ from ..core.pipeline import configure_pipeline, get_pipeline
 from ..core.proxy_manager import ProxyManager
 from ..core.sync.webdav_sync import SyncService
 from ..system.clipboard_bridge import capture_for_replace, capture_selected_text, is_blocked
-from ..system.clipboard_bridge import foreground_hwnd, replace_selection_with_text
+from ..system.clipboard_bridge import foreground_hwnd, foreground_process_name, replace_selection_with_text
 from ..system.hotkeys import HotkeyError, HotkeyManager
 from ..system.ocr_bridge import OCR_ID, OcrTask
 from ..system.single_instance import SingleInstance
@@ -324,7 +324,7 @@ class MainWindow(FluentWindow):
         """按设置注册划词浮窗热键，返回 (是否成功, 序列或错误信息)。"""
         if not bool(settings.get("popup_enabled", True)):
             self.hotkeys.unregister("popup")
-            return False, "划词浮窗已关闭"
+            return False, tr("settings.disablePopup")
         sequence = str(
             sequence if sequence is not None else settings.get("popup_hotkey", "Ctrl+Alt+T")
         )
@@ -339,7 +339,7 @@ class MainWindow(FluentWindow):
     def register_replace_hotkey(self, sequence: str | None = None) -> tuple[bool, str]:
         if not bool(settings.get("replace_enabled", True)):
             self.hotkeys.unregister("replace")
-            return False, "原地替换已关闭"
+            return False, tr("settings.disableReplace")
         sequence = str(
             sequence if sequence is not None else settings.get("replace_hotkey", "Ctrl+Alt+R")
         )
@@ -348,7 +348,7 @@ class MainWindow(FluentWindow):
     def _register_action(self, action: str, sequence: str) -> tuple[bool, str]:
         if not sequence:
             self.hotkeys.unregister(action)
-            return False, "未设置快捷键"
+            return False, tr("hotkey.unset")
         try:
             self.hotkeys.register(action, sequence)
         except HotkeyError as exc:
@@ -370,8 +370,9 @@ class MainWindow(FluentWindow):
             if self.tray is not None:
                 self.tray.notify("已跳过取词", "当前程序在取词黑名单里。")
             return
+        process = foreground_process_name() if settings.get("show_source_process", False) else ""
         text = capture_selected_text()
-        self.popup.show_for(text)
+        self.popup.show_for(text, source_process=process)
         if not text.strip() and self.tray is not None:
             self.tray.notify("没有取到文字", "先用鼠标选中要翻译的文字，再按快捷键。")
 
@@ -593,7 +594,7 @@ class MainWindow(FluentWindow):
         label = dict(i18n.LANGUAGES).get(code, code)
         text = f"界面语言已切换为「{label}」，重新打开程序后全部生效。"
         if self.tray is not None:
-            self.tray.notify("界面语言", text)
+            self.tray.notify(tr("appearance.language"), text)
 
     def _auto_sync(self) -> None:
         service = getattr(self, "sync_service", None)
@@ -605,7 +606,12 @@ class MainWindow(FluentWindow):
             settings.set("sync_last_result", f"自动同步失败：{exc}")
             settings.save()
             return
-        if self.tray is not None and result.ok:
+        if result.conflicts:
+            self.settings_page.sync_state.setText(result.message)
+            self.settings_page.sync_state.setToolTip(result.conflicts)
+            if self.tray is not None:
+                self.tray.notify("同步冲突", result.message)
+        elif self.tray is not None and result.ok:
             self.tray.notify("同步完成", result.message or "与云端一致")
 
     def start_background_services(self) -> None:
@@ -646,7 +652,7 @@ class MainWindow(FluentWindow):
     def _on_proxy_failed(self, message: str) -> None:
         self._sync_proxy_ui()
         if self.tray is not None and not self.isVisible():
-            self.tray.notify("本地代理未启动", message)
+            self.tray.notify(tr("proxy.off"), message)
 
     def show_from_tray(self) -> None:
         if self.isMinimized():
@@ -666,6 +672,9 @@ class MainWindow(FluentWindow):
     # --------------------------------------------------------------- wiring
     def _connect_signals(self) -> None:
         self.translate_page.historyChanged.connect(self.history_page.refresh)
+        self.glossary_page.changed.connect(
+            lambda: self.batch_page.reload_glossary_groups(self.glossary_db.enabled_groups()))
+        self.batch_page.reload_glossary_groups(self.glossary_db.enabled_groups())
         self.history_page.loadRequested.connect(self._load_history_entry)
         self.settings_page.settingsChanged.connect(self._on_settings_changed)
         self.settings_page.settingsChanged.connect(self._sync_tray_settings)
@@ -851,7 +860,7 @@ class MainWindow(FluentWindow):
             self.subtitle_bar.hide()
             if self._ocr_task is not None and self._ocr_task.isRunning():
                 self._ocr_task.wait(2000)
-            self.extensions.shutdown()
+            self.extensions_page.shutdown()
         except Exception:
             pass
         self.batch_page.shutdown()

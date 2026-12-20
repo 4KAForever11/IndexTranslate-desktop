@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from .i18n import t as tr
+
 from typing import Any
 
 from PyQt6.QtCore import QObject, pyqtSignal
@@ -89,7 +91,7 @@ class ProxyManager(QObject):
             return False
         except Exception as exc:  # 端口被占用之外的意外错误
             self._server = None
-            self.failed.emit(f"代理启动失败：{exc}")
+            self.failed.emit(tr("proxy.startError", exc=exc))
             return False
 
         self._server = server
