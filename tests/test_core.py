@@ -309,8 +309,11 @@ class ProxyTests(unittest.TestCase):
             calls = 0
 
             def do_POST(self):
+                # Consume the request before closing to avoid a TCP reset on Windows.
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 Limited.calls += 1
                 self.send_response(429)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
 
             def log_message(self, *args):

@@ -2,13 +2,30 @@
 from __future__ import annotations
 
 from pathlib import Path
+import unicodedata
 
 from ..config import LONG_MODEL
+from ..extensions.manifest import version_tuple
 from ..long_text import DOCUMENT_CHARS
 from .base import BaseDocumentParser, STATUS_DONE, TranslationUnit
 from .markdown_parser import _split_text
 
 PDF_ID = "ext-pdf-bilingual"
+PDF_MIN_VERSION = "1.1.1"
+
+
+def needs_pdf_update(runtime):
+    item = runtime.get(PDF_ID) if runtime else None
+    return bool(item and version_tuple(item.manifest.version) < version_tuple(PDF_MIN_VERSION))
+
+
+# Some PDF font maps encode ordinary Chinese characters as Kangxi radicals.
+# Limit normalization to that range so formulas and styled numbers are untouched.
+_RADICALS = {code: unicodedata.normalize("NFKC", chr(code)) for code in range(0x2F00, 0x2FD6)}
+
+
+def translation_text(text: str) -> str:
+    return text.translate(_RADICALS)
 
 
 class PdfParser(BaseDocumentParser):

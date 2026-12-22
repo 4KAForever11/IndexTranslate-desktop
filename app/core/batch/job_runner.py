@@ -193,6 +193,9 @@ class BatchJobRunner(QThread):
         image_b64 = None
         # 送翻的是「占位符保护后」的文本（source_text 留给展示与导出）。
         text = str(unit.meta.get("protected") or unit.source_text or "")
+        if job.get("parser_id") == "pdf":
+            from ..parsers.pdf_parser import translation_text
+            text = translation_text(text)
         if unit.is_image:
             image_b64 = self._image_payload(unit)
             text = unit.context_hint or ""

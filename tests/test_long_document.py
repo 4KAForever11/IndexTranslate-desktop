@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -14,6 +17,7 @@ from app.core.long_text import DOCUMENT_CHARS, MAX_OUTPUT, output_budget, prepar
 from app.core.models import EngineError, TranslateRequest
 from app.core.parsers import STATUS_SKIPPED, parser_for
 from app.core.parsers.markdown_parser import _split_text
+from app.core.parsers.pdf_parser import needs_pdf_update, translation_text
 from app.core.pipeline import TranslationPipeline
 from app.core.proxy_server import ProxyServer
 from app.core.proxy_utils import extract_stream_text
@@ -77,6 +81,30 @@ class LongModelTests(unittest.TestCase):
 
 
 class LongDocumentTests(unittest.TestCase):
+    def test_pdf_protocol_under_gbk(self):
+        script = Path(__file__).resolve().parents[1] / "extensions_src/ext-pdf-bilingual/main.py"
+        method = "中文路径：⼦𠮷.pdf"
+        messages = [json.dumps({"id": i, "method": method}, ensure_ascii=escaped)
+                    for i, escaped in enumerate((False, True))]
+        result = subprocess.run(
+            [sys.executable, str(script)], input=("\n".join(messages) + "\n").encode(),
+            env=dict(os.environ, PYTHONIOENCODING="gbk", PYTHONUTF8="0"),
+            capture_output=True, timeout=30, check=True,
+        )
+        replies = [json.loads(line) for line in result.stdout.decode("utf-8").splitlines()]
+        self.assertEqual([r["error"] for r in replies], ["未知方法：" + method] * 2)
+
+    def test_pdf_normalize_only_radicals(self):
+        self.assertEqual(translation_text("⼦⼭ x² ① Ａ"), "子山 x² ① Ａ")
+
+    def test_pdf_extension_update(self):
+        runtime = Mock()
+        for version, old in (("1.1.0", True), ("1.1.1", False), ("1.2.0", False)):
+            runtime.get.return_value.manifest.version = version
+            self.assertEqual(needs_pdf_update(runtime), old)
+        runtime.get.return_value = None
+        self.assertFalse(needs_pdf_update(runtime))
+
     def test_markdown_sections_and_fences(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "long.md"

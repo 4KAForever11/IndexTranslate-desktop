@@ -47,7 +47,7 @@ from .theme import Card, MutedLabel, PageWidget, StatusDot, TextLabel, colors
 
 SUGGESTED = (
     ("ext-ocr-overlay", "本地 OCR 原位贴片", "RapidOCR · 30–45 MB", "截图 → 本地识别 → 原位译文贴片"),
-    ("ext-pdf-bilingual", "PDF 双语对照", "PyMuPDF · 35–50 MB", "版面提取 → 队列翻译 → 左右对照导出"),
+    ("ext-pdf-bilingual", "PDF 双语对照", "PyMuPDF · 约 136 MB", "版面提取 → 队列翻译 → 左右对照导出"),
     ("ext-live-asr", "系统音频实时字幕", "PyAudioWPatch + sherpa-onnx · 160–260 MB", "回环抓音 → VAD 断句 → 置顶字幕"),
 )
 

@@ -20,7 +20,7 @@ import sys
 import traceback
 from typing import Any
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 log = sys.stderr
 
 MIN_BLOCK_CHARS = 1
@@ -82,7 +82,19 @@ def extract(params: dict[str, Any]) -> dict[str, Any]:
     if not os.path.isfile(path):
         raise RuntimeError(f"找不到 PDF：{path}")
     max_pages = int(params.get("max_pages") or 0)
-    doc = fitz.open(path)
+    try:
+        doc = fitz.open(path)
+    except Exception as exc:
+        raise RuntimeError("无法打开 PDF，请确认文件完整且未被占用。") from exc
+    with doc:
+        if not doc.is_pdf:
+            raise RuntimeError("文件不是有效的 PDF，请检查文件格式。")
+        if doc.needs_pass:
+            raise RuntimeError("PDF 已加密，请先解锁并另存后再导入。")
+        return {"path": path, "pages": _extract_pages(doc, max_pages)}
+
+
+def _extract_pages(doc: Any, max_pages: int) -> list[dict[str, Any]]:
     pages = []
     for page_index in range(doc.page_count):
         if max_pages and page_index >= max_pages:
@@ -110,8 +122,7 @@ def extract(params: dict[str, Any]) -> dict[str, Any]:
                 "blocks": blocks,
             }
         )
-    doc.close()
-    return {"path": path, "pages": pages}
+    return pages
 
 
 def render(params: dict[str, Any]) -> dict[str, Any]:
@@ -238,6 +249,10 @@ def dispatch(method: str, params: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> int:
+    # Frozen Windows processes may ignore PYTHONIOENCODING for redirected pipes.
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    log.reconfigure(encoding="utf-8", errors="backslashreplace")
     log.write(f"ext-pdf-bilingual {VERSION} ready (deps={_deps()})\n")
     log.flush()
     for line in sys.stdin:
@@ -269,7 +284,7 @@ def _reply(req_id: Any, ok: bool, payload: Any) -> None:
         message["result"] = payload
     else:
         message["error"] = str(payload)
-    sys.stdout.write(json.dumps(message, ensure_ascii=False) + "\n")
+    sys.stdout.write(json.dumps(message, ensure_ascii=True) + "\n")
     sys.stdout.flush()
 
 

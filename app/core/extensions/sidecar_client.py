@@ -301,7 +301,7 @@ class SidecarClient:
         if not proc or not proc.stdin:
             raise SidecarError(f"扩展「{self.name}」未启动。")
         payload = json.dumps(
-            {"id": req_id, "method": method, "params": params or {}}, ensure_ascii=False
+            {"id": req_id, "method": method, "params": params or {}}, ensure_ascii=True
         )
         with self._write_lock:
             try:

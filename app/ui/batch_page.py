@@ -42,7 +42,7 @@ from qfluentwidgets import (
 from ..core import settings
 from ..core.batch import BatchJobDB, BatchJobRunner
 from ..core.config import DEFAULT_MODEL, LONG_MODEL, MODEL_IDS, data_dir, model_label
-from ..core.parsers.pdf_parser import PDF_ID
+from ..core.parsers.pdf_parser import PDF_ID, PDF_MIN_VERSION, needs_pdf_update
 from ..core.glossary_db import DEFAULT_GROUP
 from ..core.i18n import t as tr
 from ..core.parsers.image_batch_parser import export_review, read_review
@@ -587,6 +587,9 @@ class BatchPage(PageWidget):
 
     def import_pdfs(self, paths, source, target, model):
         runtime = getattr(self.window(), "extensions", None)
+        if needs_pdf_update(runtime):
+            self._pdf_status(f"请在扩展中心将「PDF 双语对照」更新至 {PDF_MIN_VERSION} 或更高版本，修复中文路径和正文乱码。")
+            return False
         client = runtime.client(PDF_ID) if runtime else None
         if not client or self._pdf_worker is not None:
             self._pdf_status("正在读取 PDF" if client else "请在扩展中心安装并启用「PDF 双语对照」。")

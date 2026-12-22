@@ -9,7 +9,7 @@ from qfluentwidgets import (ComboBox, FluentIcon, PlainTextEdit, PrimaryPushButt
 from ..core.config import LONG_MODEL, settings
 from ..core.languages import source_languages, target_languages
 from ..core.parsers import STATUS_DONE, STATUS_FAILED, parser_by_id
-from ..core.parsers.pdf_parser import PDF_ID
+from ..core.parsers.pdf_parser import PDF_ID, PDF_MIN_VERSION, needs_pdf_update
 from .theme import MutedLabel, PageWidget, TextLabel
 
 
@@ -98,7 +98,7 @@ class PdfPage(PageWidget):
         batch.runner.jobProgress.connect(self.progress_changed)
         batch.runner.jobFinished.connect(self.progress_changed)
         batch.runner.finished.connect(self.controls)
-        parent.extensions.changed.connect(self.controls)
+        parent.extensions.changed.connect(self.refresh)
         self.refresh()
 
     def showEvent(self, event):
@@ -165,7 +165,10 @@ class PdfPage(PageWidget):
             self.info.setText(summary)
             self.progress.setValue(int(100 * done / len(self.units)))
         elif not self.batch._pdf_worker:
-            self.info.setText("尚未打开 PDF" if self.host.extensions.is_enabled(PDF_ID) else "PDF 双语对照扩展未启用")
+            if needs_pdf_update(self.host.extensions):
+                self.info.setText(f"请更新「PDF 双语对照」至 {PDF_MIN_VERSION} 或更高版本，修复中文路径和正文乱码。")
+            else:
+                self.info.setText("尚未打开 PDF" if self.host.extensions.is_enabled(PDF_ID) else "PDF 双语对照扩展未启用")
         self.segments.blockSignals(False)
         self.preview()
         self.controls()
@@ -185,7 +188,9 @@ class PdfPage(PageWidget):
     def controls(self):
         busy = self.batch._queued > 0 or self.batch.runner.isRunning()
         loaded = bool(self.units)
-        ready = self.host.extensions.is_enabled(PDF_ID)
+        outdated = needs_pdf_update(self.host.extensions)
+        ready = self.host.extensions.is_enabled(PDF_ID) and not outdated
+        self.extension.setText("更新 PDF 扩展" if outdated else "安装或启用 PDF 扩展")
         self.extension.setVisible(not ready)
         self.open_button.setEnabled(ready and not self.batch._pdf_worker)
         complete = loaded and all(u.status == STATUS_DONE for u in self.units)

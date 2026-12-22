@@ -160,7 +160,7 @@ function Build-Extensions {
         # 源码清单里 entry 写的是 main.py（开发时用 python 直接跑），打包后入口是 main.exe。
         # 必须在上面那次拷贝之后再改写，否则会被源目录的 manifest.json 覆盖掉。
         # 注意：必须用 .NET 的 UTF-8 读取，Get-Content 会按 CP936 解码，中文 name/description 直接坏掉。
-        $stagedManifest = [System.IO.Path]::GetFullPath((Join-Path $stage "manifest.json"))
+        $stagedManifest = (Get-Item -LiteralPath (Join-Path $stage "manifest.json")).FullName
         $stagedRaw = [System.IO.File]::ReadAllText($stagedManifest, [System.Text.Encoding]::UTF8)
         $staged = $stagedRaw | ConvertFrom-Json
         if ($staged.entry -eq "main.py") {

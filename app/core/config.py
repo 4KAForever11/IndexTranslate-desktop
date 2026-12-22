@@ -17,7 +17,7 @@ APP_NAME = "IndexTranslate desktop"
 APP_PROJECT = "IndexTranslate-desktop"
 APP_SLUG = "IndexTranslate"
 VERSION = "2.7.0"
-BUILD_ID = 0  # Increment before rebuilding the same version; reset on version bump.
+BUILD_ID = 1  # Increment before rebuilding the same version; reset on version bump.
 
 API_BASE = "https://index-translate.bilibili.com/v1"
 SERVICE_HOME = "https://index-translate.bilibili.com/site/home.html"
