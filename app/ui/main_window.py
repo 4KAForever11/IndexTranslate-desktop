@@ -48,6 +48,7 @@ from ..system.single_instance import SingleInstance
 from ..workers.translation_worker import TranslationRequest, TranslationWorker
 from .about_page import AboutPage
 from .batch_page import BatchPage
+from .pdf_page import PdfPage
 from .capture_overlay import CaptureOverlay
 from .extensions_page import ExtensionsPage
 from .glossary_page import GlossaryPage
@@ -110,6 +111,7 @@ class MainWindow(FluentWindow):
         self.history_page = HistoryPage(self.history_db, self)
         self.glossary_page = GlossaryPage(self.glossary_db, self)
         self.batch_page = BatchPage(self)
+        self.pdf_page = PdfPage(self.batch_page, self)
         self.extensions_page = ExtensionsPage(self.extensions, self)
         self.settings_page = SettingsPage(self.proxy_manager, self.sync_service, self)
         self.about_page = AboutPage(self)
@@ -126,6 +128,7 @@ class MainWindow(FluentWindow):
         self.addSubInterface(self.history_page, FluentIcon.HISTORY, tr("nav.history"))
         self.addSubInterface(self.glossary_page, FluentIcon.DICTIONARY, tr("nav.glossary"))
         self.addSubInterface(self.batch_page, FluentIcon.TILES, tr("nav.batch"))
+        self.addSubInterface(self.pdf_page, FluentIcon.DOCUMENT, tr("nav.pdf"))
         self.addSubInterface(self.extensions_page, FluentIcon.APPLICATION, tr("nav.extensions"))
 
         self.navigationInterface.addSeparator()

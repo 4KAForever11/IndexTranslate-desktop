@@ -24,6 +24,7 @@ from .base import (
 from .image_batch_parser import ImageBatchParser, natural_key
 from .json_i18n_parser import JsonI18nParser
 from .markdown_parser import MarkdownParser
+from .pdf_parser import PdfParser
 from .placeholder_guard import Guard, PlaceholderGuard, protect_batch
 from .subtitle_parser import SubtitleParser
 
@@ -32,6 +33,7 @@ PARSERS: tuple[type[BaseDocumentParser], ...] = (
     SubtitleParser,
     JsonI18nParser,
     MarkdownParser,
+    PdfParser,
 )
 
 _REGISTRY: dict[str, BaseDocumentParser] = {}

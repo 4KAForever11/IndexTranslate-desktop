@@ -176,13 +176,14 @@ def build_chat_payload(
     return payload
 
 
-def iter_sse_text(lines: Iterator[str], cancel_event: threading.Event) -> Iterator[str]:
+def iter_sse_text(lines: Iterator[str], cancel_event: threading.Event, *, require_end=False) -> Iterator[str]:
     """Yield content deltas from an OpenAI-style SSE line stream.
 
     Chunks without ``choices``, empty ``choices`` and non-object chunks are
     skipped rather than raising: the free service occasionally interleaves
     keep-alive or usage frames.
     """
+    stopped = False
     for line in lines:
         if cancel_event.is_set():
             return
@@ -205,10 +206,16 @@ def iter_sse_text(lines: Iterator[str], cancel_event: threading.Event) -> Iterat
         choices = chunk.get("choices") or []
         if not choices:
             continue
+        if choices[0].get("finish_reason") == "length":
+            raise EngineError("译文达到输出上限，请缩短分段后重试。")
+        if choices[0].get("finish_reason") == "stop":
+            stopped = True
         delta = choices[0].get("delta") or {}
         piece = delta.get("content")
         if piece:
             yield piece
+    if require_end and not stopped and not cancel_event.is_set():
+        raise EngineError("长文传输中断，未收到完整译文，请重试。")
 
 
 def read_json_text(response: httpx.Response) -> str:
@@ -220,4 +227,6 @@ def read_json_text(response: httpx.Response) -> str:
         raise RetryableEngineError("服务返回了无法解析的响应。", None, raw[:300])
     if isinstance(data, dict) and "error" in data:
         raise EngineError("翻译服务返回错误，请稍后重试。", server_message(raw))
+    if isinstance(data, dict) and data.get("choices") and data["choices"][0].get("finish_reason") == "length":
+        raise EngineError("译文达到输出上限，请缩短分段后重试。")
     return json_content(data)

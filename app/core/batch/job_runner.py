@@ -17,7 +17,7 @@ from typing import Any
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from ..config import settings
+from ..config import LONG_MODEL, settings
 from ..image_utils import prepare_image
 from ..models import EngineError, TranslateRequest
 from ..parsers import Guard
@@ -158,6 +158,8 @@ class BatchJobRunner(QThread):
                 if chunk.delta:
                     pieces.append(chunk.delta)
             text = "".join(pieces).strip()
+            if self._cancel.is_set():
+                raise EngineError("已取消")
             if not text:
                 raise EngineError("服务没有返回译文，请稍后重试。")
 
@@ -203,7 +205,7 @@ class BatchJobRunner(QThread):
             model=str(job.get("model") or settings.get("model") or ""),
             glossary_group=job.get("glossary_group"),
             use_cache=not unit.warn,
-            stream=False,
+            stream=job.get("model") == LONG_MODEL,
             scene="document",
             extra={"timeout": float(settings.get("timeout", 120) or 120)},
         )

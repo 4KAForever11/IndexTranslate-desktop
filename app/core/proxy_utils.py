@@ -21,6 +21,7 @@ _KEY_FIELDS = (
     "temperature",
     "top_p",
     "max_tokens",
+    "max_completion_tokens",
     "stop",
     "presence_penalty",
     "frequency_penalty",
@@ -205,15 +206,19 @@ def sse_from_text(text: str, model: str, chunk_size: int = 160) -> bytes:
     return "".join(out).encode("utf-8")
 
 
-def extract_stream_text(raw: bytes) -> str:
+def extract_stream_text(raw: bytes, *, require_end=False) -> str:
     """Sum the ``delta.content`` of a buffered SSE stream."""
     pieces: list[str] = []
+    complete = False
     for line in raw.split(b"\n"):
         line = line.strip()
         if not line.startswith(b"data:"):
             continue
         data = line[5:].strip()
-        if not data or data == b"[DONE]":
+        if data == b"[DONE]":
+            complete = True
+            break
+        if not data:
             continue
         try:
             parsed = json.loads(data)
@@ -221,13 +226,21 @@ def extract_stream_text(raw: bytes) -> str:
             continue
         if not isinstance(parsed, dict):
             continue
+        if "error" in parsed:
+            return ""
         choices = parsed.get("choices")
         if not isinstance(choices, list) or not choices:
             continue
-        delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+        if not isinstance(choices[0], dict):
+            continue
+        if choices[0].get("finish_reason") == "length":
+            return ""
+        if choices[0].get("finish_reason") == "stop":
+            complete = True
+        delta = choices[0].get("delta")
         if isinstance(delta, dict) and isinstance(delta.get("content"), str):
             pieces.append(delta["content"])
-    return "".join(pieces)
+    return "".join(pieces) if complete or not require_end else ""
 
 
 def extract_json_text(raw: bytes) -> str:
@@ -240,6 +253,8 @@ def extract_json_text(raw: bytes) -> str:
         return ""
     choices = parsed.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return ""
+    if choices[0].get("finish_reason") == "length":
         return ""
     message = choices[0].get("message")
     if not isinstance(message, dict):

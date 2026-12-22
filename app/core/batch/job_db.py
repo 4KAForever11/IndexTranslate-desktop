@@ -142,6 +142,14 @@ class BatchJobDB:
             ).fetchone()
         return _job_row(row) if row else None
 
+    def set_languages(self, job_id, source, target):
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE batch_jobs SET source_lang=?,target_lang=? WHERE job_id=? AND NOT EXISTS "
+                "(SELECT 1 FROM batch_units WHERE job_id=? AND status!='pending')",
+                (source, target, job_id, job_id),
+            )
+
     def jobs(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(

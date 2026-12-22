@@ -303,7 +303,8 @@ class ImageAndRegistryTests(unittest.TestCase):
     def test_supported_extensions_and_lookup(self) -> None:
         self.assertIn(".srt", supported_extensions())
         self.assertEqual(parser_for("x.json").parser_id, "json_i18n")
-        self.assertIsNone(parser_for("x.pdf"))
+        self.assertEqual(parser_for("x.pdf").parser_id, "pdf")
+        self.assertIsNone(parser_for("x.unsupported"))
 
 
 if __name__ == "__main__":

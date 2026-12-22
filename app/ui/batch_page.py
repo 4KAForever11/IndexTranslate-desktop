@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 
-from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QSize, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QImageReader, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -41,7 +41,8 @@ from qfluentwidgets import (
 
 from ..core import settings
 from ..core.batch import BatchJobDB, BatchJobRunner
-from ..core.config import MODEL_IDS, data_dir, model_label
+from ..core.config import DEFAULT_MODEL, LONG_MODEL, MODEL_IDS, data_dir, model_label
+from ..core.parsers.pdf_parser import PDF_ID
 from ..core.glossary_db import DEFAULT_GROUP
 from ..core.i18n import t as tr
 from ..core.parsers.image_batch_parser import export_review, read_review
@@ -201,8 +202,30 @@ class ReviewDrawer(Card):
             self._fit()
 
 
+class PdfImport(QThread):
+    parsed = pyqtSignal(object, object, object)
+    error = pyqtSignal(str)
+
+    def __init__(self, client, files, options, parent):
+        super().__init__(parent)
+        self.client, self.files, self.options = client, files, options
+
+    def run(self):
+        for path in self.files:
+            if self.isInterruptionRequested():
+                break
+            try:
+                units = parser_by_id("pdf").parse([path], client=self.client, model=self.options["model"])
+                self.parsed.emit(path, units, self.options)
+            except Exception as exc:
+                self.error.emit(f"{path.name} · {exc}")
+
+
 class BatchPage(PageWidget):
     changed = pyqtSignal()
+    pdfStatus = pyqtSignal(str)
+    pdfAdded = pyqtSignal(str)
+    pdfFinished = pyqtSignal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -218,6 +241,7 @@ class BatchPage(PageWidget):
         # 已排入队列但还没跑完的任务数：runner.current_job 只有在真正开跑后才有值，
         # 用它判断"忙碌"会让「暂停」在排队阶段一直是灰的。
         self._queued = 0
+        self._pdf_worker = None
         self._build_ui()
         self._connect_runner()
         self.setAcceptDrops(True)
@@ -524,8 +548,15 @@ class BatchPage(PageWidget):
         added = 0
         for parser, group_files in groups:
             title = group_files[0].name if len(group_files) == 1 else f"{len(group_files)} 张图片"
+            model = self.model_combo.currentData()
+            if parser.parser_id == "pdf":
+                continue
+            if parser.parser_id == "image_batch" and model == LONG_MODEL:
+                self._warn("图片不支持长文模型", "本组图片将使用 35B 模型。")
+                model = DEFAULT_MODEL
             try:
-                units = parser.parse(group_files)
+                units = (parser.parse(group_files, model=model) if parser.parser_id == "markdown"
+                         else parser.parse(group_files))
             except Exception as exc:  # 解析失败也要留痕，而不是静默丢掉
                 self._error(f"{title} 解析失败：{exc}")
                 continue
@@ -537,7 +568,7 @@ class BatchPage(PageWidget):
                 files=group_files,
                 source_lang=str(self.src_combo.currentData() or "auto"),
                 target_lang=str(self.tgt_combo.currentData() or "zh"),
-                model=str(self.model_combo.currentData() or ""),
+                model=str(model or ""),
                 glossary_group=self.glossary_combo.currentData(),
                 export_mode=str(self.export_combo.currentData() or "bilingual"),
             )
@@ -548,7 +579,54 @@ class BatchPage(PageWidget):
         if added:
             self.reload_jobs()
             self.changed.emit()
+        pdfs = [files[0] for parser, files in groups if parser.parser_id == "pdf"]
+        if pdfs and self.import_pdfs(pdfs, self.src_combo.currentData(), self.tgt_combo.currentData(),
+                                     self.model_combo.currentData()):
+            added += len(pdfs)
         return added
+
+    def import_pdfs(self, paths, source, target, model):
+        runtime = getattr(self.window(), "extensions", None)
+        client = runtime.client(PDF_ID) if runtime else None
+        if not client or self._pdf_worker is not None:
+            self._pdf_status("正在读取 PDF" if client else "请在扩展中心安装并启用「PDF 双语对照」。")
+            return False
+        options = dict(source_lang=source, target_lang=target, model=model,
+                       glossary_group=self.glossary_combo.currentData())
+        worker = PdfImport(client, paths, options, self)
+        self._pdf_worker = worker
+        self._pdf_errors = []
+        worker.parsed.connect(self._pdf_parsed)
+        worker.error.connect(self._pdf_error)
+        worker.finished.connect(self._pdf_finished)
+        self._pdf_status(f"正在提取 {len(paths)} 份 PDF 的正文…")
+        self._refresh_actions()
+        worker.start()
+        return True
+
+    def _pdf_status(self, message):
+        self.unit_state.setText(message)
+        self.pdfStatus.emit(message)
+
+    def _pdf_error(self, message):
+        self._pdf_errors.append(message)
+        self._pdf_status(message)
+
+    def _pdf_parsed(self, path, units, options):
+        job_id = self.db.create_job(title=path.name, files=[path], parser_id="pdf", **options)
+        self.db.add_units(job_id, units)
+        self._selected = job_id
+        self.reload_jobs()
+        self.changed.emit()
+        self.pdfAdded.emit(job_id)
+
+    def _pdf_finished(self):
+        self._pdf_worker.deleteLater()
+        self._pdf_worker = None
+        self._refresh_actions()
+        self.pdfFinished.emit()
+        if self._pdf_errors:
+            self._pdf_status(f"{len(self._pdf_errors)} 份导入失败 · {self._pdf_errors[0]}")
 
     def pick_files(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
@@ -585,12 +663,14 @@ class BatchPage(PageWidget):
         self.changed.emit()
 
     # --------------------------------------------------------------------- run
-    def start(self) -> None:
+    def start(self, *, only=None) -> None:
         if not self._jobs:
             self._warn("队列为空", "先添加要翻译的文件。")
             return
         queued = 0
         for job_id, job in self._jobs.items():
+            if only and job_id != only:
+                continue
             pending = self.db.pending_units(job_id)
             if not pending:
                 continue
@@ -864,7 +944,8 @@ class BatchPage(PageWidget):
         default = str(default_dir / (f"{stem}-{mode}" if images else f"{stem}.{mode}{suffix}"))
         path, selected = QFileDialog.getSaveFileName(
             self, "导出翻译结果", default,
-            "Markdown (*.md);;TXT (*.txt);;JSON (*.json);;CSV (*.csv)" if images else "所有文件 (*.*)"
+            "Markdown (*.md);;TXT (*.txt);;JSON (*.json);;CSV (*.csv)" if images else
+            ("PDF (*.pdf)" if parser.parser_id == "pdf" else "所有文件 (*.*)")
         )
         if not path:
             return
@@ -897,8 +978,8 @@ class BatchPage(PageWidget):
     def _refresh_actions(self) -> None:
         has_jobs = bool(self._jobs)
         busy = self._queued > 0 or bool(self.runner.current_job)
-        self.clear_button.setEnabled(has_jobs and not busy)
-        self.start_button.setEnabled(has_jobs and not busy)
+        self.clear_button.setEnabled(has_jobs and not busy and not self._pdf_worker)
+        self.start_button.setEnabled(has_jobs and not busy and not self._pdf_worker)
         self.pause_button.setEnabled(busy)
         if not busy and self.pause_button.text() != "暂停":
             self.pause_button.setText("暂停")
@@ -942,6 +1023,10 @@ class BatchPage(PageWidget):
             super().dropEvent(event)
 
     def shutdown(self) -> None:
+        if self._pdf_worker and self._pdf_worker.isRunning():
+            self._pdf_worker.requestInterruption()
+            self._pdf_worker.client.stop()
+            self._pdf_worker.wait(4000)
         if self.runner.isRunning():
             self.runner.stop(wait_ms=4000)
         self.db.close()

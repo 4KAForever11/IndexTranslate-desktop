@@ -18,6 +18,9 @@ Behaviour worth knowing:
 
 from __future__ import annotations
 
+from ..config import LONG_INPUT_CHARS, LONG_MODEL
+from ..long_text import TEXT_ONLY, output_budget
+
 import threading
 import time
 from typing import Any, Iterator
@@ -96,6 +99,8 @@ class IndexTranslateEngine(BaseEngine):
     ) -> tuple[str | list[dict[str, Any]], int]:
         glossary = "、".join(matched_terms)
         if req.is_image:
+            if req.model == LONG_MODEL:
+                raise EngineError(TEXT_ONLY)
             return (
                 build_image_prompt(
                     self._data_url(req.image_b64 or ""),
@@ -114,7 +119,10 @@ class IndexTranslateEngine(BaseEngine):
             instruction=req.instruction,
             glossary=glossary,
         )
-        # Generous but bounded: the endpoint truncates anything above its cap.
+        if req.model == LONG_MODEL:
+            if len(req.text) > LONG_INPUT_CHARS:
+                raise EngineError("超过长文输入上限，请分段或通过批量工作台翻译。")
+            return content, output_budget(content, req.extra.get("max_tokens"))
         max_tokens = min(4096, max(1024, int(len(req.text) * 1.25) + 256))
         return content, max_tokens
 
@@ -132,6 +140,8 @@ class IndexTranslateEngine(BaseEngine):
         content, max_tokens = self._content(req, matched_terms)
         temperature = float(req.extra.get("temperature") or 0.0)
         timeout = float(req.extra.get("timeout") or self.timeout)
+        if req.model == LONG_MODEL:
+            timeout = max(timeout, 600.0)
         handle: ResponseHandle | None = req.extra.get("handle")
         payload = self._payload(
             req,
@@ -166,7 +176,7 @@ class IndexTranslateEngine(BaseEngine):
                                 yield self._chunk(text, req, done=True)
                                 return
 
-                            for piece in iter_sse_text(response.iter_lines(), cancel):
+                            for piece in iter_sse_text(response.iter_lines(), cancel, require_end=req.model == LONG_MODEL):
                                 emitted += piece
                                 yield self._chunk(piece, req)
 

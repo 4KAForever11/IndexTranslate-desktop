@@ -29,7 +29,9 @@ from typing import Any
 import httpx
 
 from .api_client import new_client
-from .config import API_BASE, DEFAULT_MODEL, MODELS, data_dir
+from .config import API_BASE, DEFAULT_MODEL, LONG_MODEL, MODELS, data_dir
+from .long_text import prepare_long_payload
+from .models import EngineError
 from .proxy_cache import ProxyCache
 from .proxy_throttle import ModelCooldowns, RequestGate
 from .proxy_utils import (
@@ -176,6 +178,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         want_stream = bool(payload.get("stream"))
 
         self._inject_glossary(payload)
+        try:
+            prepare_long_payload(payload)
+        except EngineError as exc:
+            self._error(400, exc.message, "invalid_request_error")
+            return
 
         cache: ProxyCache | None = self._state.get("cache")
         cache_key = make_cache_key(payload) if cache is not None else ""
@@ -234,7 +241,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         """``(api_base, model, api_key, native)`` tuples in fallback order."""
         policy = self._policy
         primary_base = str(self._state["api_base"]).rstrip("/")
-        if not policy.get("fallback_enabled", True):
+        if payload["model"] == LONG_MODEL or not policy.get("fallback_enabled", True):
             return [(primary_base, str(payload["model"]), "", True)]
 
         known = [model_id for model_id, _ in MODELS]
@@ -245,7 +252,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if fb_base:
             fb_model = str(policy.get("fallback_model") or "").strip() or str(payload["model"])
             attempts.append((fb_base, fb_model, str(policy.get("fallback_api_key") or ""), False))
-        return attempts
+        return [item for item in attempts if item[1] != LONG_MODEL]
 
     def _forward(
         self,
@@ -256,6 +263,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     ) -> None:
         attempts = self._attempts(payload)
         timeout = float(self._state["timeout"])
+        if payload["model"] == LONG_MODEL:
+            timeout = max(timeout, 600.0)
         last_status = 502
         last_message = "Upstream request failed"
 
@@ -365,7 +374,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
-            self._store(cache, cache_key, extract_stream_text(bytes(buffered)), model)
+            text = extract_stream_text(bytes(buffered), require_end=model == LONG_MODEL)
+            self._store(cache, cache_key, text, model)
             return
 
         body = response.read()

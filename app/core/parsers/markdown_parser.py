@@ -9,7 +9,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from ..config import MAX_INPUT_CHARS
+from ..config import MAX_INPUT_CHARS, LONG_MODEL
+from ..long_text import DOCUMENT_CHARS
 from .base import (
     STATUS_DONE,
     STATUS_SKIPPED,
@@ -36,12 +37,16 @@ class MarkdownParser(BaseDocumentParser):
         self._guard = PlaceholderGuard()
 
     # ------------------------------------------------------------------ parse
-    def parse(self, file_paths: list[Path]) -> list[TranslationUnit]:
+    def parse(self, file_paths: list[Path], *, model: str = "") -> list[TranslationUnit]:
         units: list[TranslationUnit] = []
         index = 0
         for path in file_paths:
             text = _read_text(path)
-            for block_no, (raw, translatable) in enumerate(_split_blocks(text)):
+            limit = DOCUMENT_CHARS if model == LONG_MODEL else MAX_INPUT_CHARS
+            blocks = _split_blocks(text)
+            if model == LONG_MODEL:
+                blocks = _merge_prose(blocks, limit)
+            for block_no, (raw, translatable) in enumerate(blocks):
                 location = f"{path.name} · 块 {block_no + 1}"
                 if not translatable:
                     units.append(
@@ -55,7 +60,7 @@ class MarkdownParser(BaseDocumentParser):
                     )
                     index += 1
                     continue
-                parts = _split_text(raw, MAX_INPUT_CHARS)
+                parts = _split_text(raw, limit)
                 for part_no, part in enumerate(parts):
                     protected, mapping = self._guard.protect(part)
                     units.append(
@@ -188,23 +193,36 @@ def _split_blocks(text: str) -> list[tuple[str, bool]]:
     return blocks
 
 
+def _merge_prose(blocks, limit):
+    merged = []
+    for text, translate in blocks:
+        if (translate and merged and merged[-1][1] and not _HEADING.match(text)
+                and len(merged[-1][0]) + 2 + len(text) <= limit):
+            merged[-1] = (merged[-1][0] + "\n\n" + text, True)
+        else:
+            merged.append((text, translate))
+    return merged
+
+
 def _split_text(text: str, limit: int) -> list[str]:
     """把超长块切成若干段，保证 "".join(parts) == text，导出时直接拼接还原。"""
     if len(text) <= limit:
         return [text]
-    sentences = [part for part in _SENTENCE_END.split(text) if part]
-    if not sentences:
-        sentences = [text[i : i + limit] for i in range(0, len(text), limit)]
     parts: list[str] = []
-    buffer = ""
-    for sentence in sentences:
-        if buffer and len(buffer) + len(sentence) > limit:
-            parts.append(buffer)
-            buffer = sentence
-        else:
-            buffer += sentence
-    if buffer:
-        parts.append(buffer)
+    start = 0
+    while len(text) - start > limit:
+        end = start + limit
+        window = text[start + limit // 2:end]
+        cut = window.rfind("\n") + 1
+        if not cut:
+            cut = max((m.end() for m in _SENTENCE_END.finditer(window)), default=0)
+        if not cut:
+            cut = window.rfind(" ") + 1
+        if cut:
+            end = start + limit // 2 + cut
+        parts.append(text[start:end])
+        start = end
+    parts.append(text[start:])
     return parts
 
 

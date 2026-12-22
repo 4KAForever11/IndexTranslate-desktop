@@ -34,7 +34,7 @@ from qfluentwidgets import (
 )
 
 from ..core import settings
-from ..core.config import DEFAULT_MODEL, MAX_INPUT_CHARS, MODELS
+from ..core.config import DEFAULT_MODEL, LONG_MODEL, MODELS, input_limit
 from ..core.glossary_db import GlossaryDB
 from ..core.history_db import HistoryDB
 from ..core.i18n import t as tr
@@ -75,7 +75,7 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: tran
 """
 
 # 草稿只保留最近的这么多字符，避免 settings.json 被长文撑大
-DRAFT_MAX_CHARS = 20000
+DRAFT_MAX_CHARS = input_limit(LONG_MODEL)
 
 
 class _InputEdit(PlainTextEdit):
@@ -136,10 +136,10 @@ class TranslatePage(PageWidget):
         self._active_style = str(settings.get("active_style", "plain") or "")
         self._build_ui()
         self._restore_defaults()
-        self._update_counter()
         self._set_status("就绪", colors()["accent"])
         on_theme_changed(self.apply_theme)
         self.restore_draft()
+        self._update_counter()
         self._connect_draft_signals()
 
     # --------------------------------------------------------------------- UI
@@ -183,7 +183,8 @@ class TranslatePage(PageWidget):
         self.swap_button.setToolTip("交换源语言与目标语言")
         self.model_combo = ComboBox()
         self.model_combo.setMinimumWidth(150)
-        self.model_combo.setToolTip("模型越大质量越好，越小速度越快")
+        self.model_combo.setToolTip("Index-Nailong-9B · 长文翻译（仅文本）")
+        self._before_image_model = None
 
         caption_src = MutedLabel("源语言", size=12)
         caption_tgt = MutedLabel("目标语言", size=12)
@@ -316,6 +317,7 @@ class TranslatePage(PageWidget):
         layout.addLayout(footer)
 
         self.editor.textChanged.connect(self._update_counter)
+        self.model_combo.currentIndexChanged.connect(self._update_counter)
         self.editor.textChanged.connect(self._clear_context)
         self.editor.imagePasted.connect(self.set_image_from_qimage)
         self.drop_area.fileDropped.connect(self.set_image_from_path)
@@ -438,6 +440,9 @@ class TranslatePage(PageWidget):
 
     @staticmethod
     def _select_lang(combo: ComboBox, value: str, fallback: str = "") -> None:
+        if (index := combo.findData(value)) >= 0:
+            combo.setCurrentIndex(index)
+            return
         for index in range(combo.count()):
             data = combo.itemData(index)
             if data == value or (fallback and data and fallback in str(data)):
@@ -513,9 +518,10 @@ class TranslatePage(PageWidget):
         self._last_clip_text = text
         if self.is_busy():
             return
-        if len(text) > MAX_INPUT_CHARS:
+        limit = input_limit(self._before_image_model or self.model_combo.currentData())
+        if len(text) > limit:
             self._set_status(
-                f"剪贴板内容 {len(text):,} 字，超过 {MAX_INPUT_CHARS:,} 字上限，未自动翻译",
+                f"剪贴板内容 {len(text):,} 字，超过 {limit:,} 字上限，未自动翻译",
                 colors()["warn"],
             )
             return
@@ -549,10 +555,21 @@ class TranslatePage(PageWidget):
 
     def _update_counter(self) -> None:
         count = len(self.editor.toPlainText())
-        self.counter.setText(f"{count:,} 字 · 上限 {MAX_INPUT_CHARS:,}")
+        self.counter.setText(f"{count:,} 字 · 上限 {input_limit(self.model_combo.currentData()):,}")
 
     def _set_image_ui(self, has_image: bool) -> None:
         """The image caption carries the file details, so the text footer hides."""
+        index = self.model_combo.findData(LONG_MODEL)
+        if has_image and index >= 0:
+            if self.model_combo.currentData() == LONG_MODEL:
+                self._before_image_model = LONG_MODEL
+                self._select_lang(self.model_combo, DEFAULT_MODEL)
+            self.model_combo.removeItem(index)
+        elif not has_image and index < 0:
+            self.model_combo.addItem(dict(MODELS)[LONG_MODEL], userData=LONG_MODEL)
+            if self._before_image_model:
+                self._select_lang(self.model_combo, self._before_image_model)
+                self._before_image_model = None
         self.counter.setVisible(not has_image)
         self.src_meta.setText("")
 
@@ -615,7 +632,7 @@ class TranslatePage(PageWidget):
             ("model", self.model_combo, DEFAULT_MODEL),
         )
         for key, combo, fallback in pairs:
-            value = str(draft.get(key) or "") or fallback
+            value = str(draft.get(key) or settings.get(key, fallback) or fallback)
             index = combo.findData(value)
             if index >= 0:
                 blocked = combo.blockSignals(True)
@@ -779,10 +796,11 @@ class TranslatePage(PageWidget):
                 self._warn("还没有内容", "请输入或粘贴要翻译的文本，或者拖入一张图片。")
                 self.editor.setFocus()
                 return
-            if len(text) > MAX_INPUT_CHARS:
+            limit = input_limit(self.model_combo.currentData())
+            if len(text) > limit:
                 self._warn(
                     "文本过长",
-                    f"当前 {len(text):,} 字，超过单次上限 {MAX_INPUT_CHARS:,} 字，请分段翻译。",
+                    f"当前 {len(text):,} 字，超过单次上限 {limit:,} 字，请分段翻译。",
                 )
                 return
 

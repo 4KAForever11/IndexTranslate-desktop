@@ -20,6 +20,9 @@ together, so the error is raised and the user keeps the partial text.
 
 from __future__ import annotations
 
+from .config import LONG_MODEL
+from .long_text import TEXT_ONLY
+
 import threading
 from dataclasses import replace
 from typing import Iterator
@@ -129,7 +132,8 @@ class TranslationPipeline:
 
     def _candidates(self, req: TranslateRequest) -> list[tuple[object, str]]:
         wanted: list[tuple[str, str]] = [(req.engine_id, req.model)]
-        wanted.extend(self.fallback_chain)
+        if req.model != LONG_MODEL:
+            wanted.extend(pair for pair in self.fallback_chain if pair[1] != LONG_MODEL)
 
         out: list[tuple[object, str]] = []
         seen: set[tuple[str, str]] = set()
@@ -158,6 +162,8 @@ class TranslationPipeline:
         if cancel.is_set():
             return
 
+        if req.is_image and req.model == LONG_MODEL:
+            raise EngineError(TEXT_ONLY)
         terms = self._resolve_terms(req)
         cache_key = ""
 

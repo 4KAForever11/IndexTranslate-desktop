@@ -16,12 +16,13 @@ from typing import Any
 APP_NAME = "IndexTranslate desktop"
 APP_PROJECT = "IndexTranslate-desktop"
 APP_SLUG = "IndexTranslate"
-VERSION = "2.6.1"
+VERSION = "2.7.0"
 BUILD_ID = 0  # Increment before rebuilding the same version; reset on version bump.
 
 API_BASE = "https://index-translate.bilibili.com/v1"
 SERVICE_HOME = "https://index-translate.bilibili.com/site/home.html"
 DEFAULT_MODEL = "Index-Translate-35B-A3B"
+LONG_MODEL = "Index-Nailong-9B"
 
 # 官方分发渠道：GitHub 为主，Gitee 同步镜像。关于页与托盘都直接跳到这两个地址，
 # 用户拿它核对下载来源，避免被同名改包的伪冒版本骗到。
@@ -41,11 +42,17 @@ MODELS: list[tuple[str, str]] = [
     ("Index-Translate-35B-A3B", "35B · 旗舰"),
     ("Index-Translate-9B", "9B · 均衡"),
     ("Index-Translate-2B", "2B · 极速"),
+    (LONG_MODEL, "9B · 长文"),
 ]
 MODEL_IDS = [m for m, _ in MODELS]
 
 # Free public endpoint: no auth, no SLA. Keep requests modest.
 MAX_INPUT_CHARS = 12000
+LONG_INPUT_CHARS = 96000
+
+
+def input_limit(model: str) -> int:
+    return LONG_INPUT_CHARS if model == LONG_MODEL else MAX_INPUT_CHARS
 IMAGE_MAX_SIDE = 2048
 IMAGE_MAX_BYTES = 4 * 1024 * 1024
 
