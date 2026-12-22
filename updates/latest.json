@@ -1,23 +1,23 @@
 {
   "app": "IndexTranslate-desktop",
-  "version": "2.7.0",
-  "build_id": 1,
-  "tag": "v2.7.0",
-  "name": "v2.7.0",
-  "page_url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/tag/v2.7.0",
-  "notes": "## v2.7.0 热修版（build 1）\n\n**使用 PDF 翻译的用户请同时更新扩展。** 打开「扩展中心」，刷新在线目录，将「PDF 双语对照」更新至 1.1.1 并启用。也可以从本页下载 ext-pdf-bilingual-1.1.1.zip，在扩展中心手动安装。已经安装主程序 v2.7.0 的用户也可单独更新此扩展来解决导入失败。\n\n- 修复 Windows 下中文文件名、中文目录和特殊字符导致的 PDF 打开失败、正文或错误提示乱码。\n- 改进加密、损坏和格式错误的 PDF 提示。翻译时转换 PDF 字体映射产生的康熙部首字符，原文预览保持不变。\n- 旧版 PDF 扩展会在「PDF 长文」页提示更新。主程序支持检测同版本热修。\n\n## v2.7.0 主要功能\n\n- 新增长文模型 Index-Nailong-9B 和本地代理支持，单次可输入 96,000 字符。长文输出预算随上下文动态调整，最高 131,072 tokens。\n- 「PDF 长文」与批量工作台共享任务，支持按页码查看、断点续翻、重试和双栏对照或仅译文导出。PDF、Markdown 和 TXT 长文按最多 48,000 字符分段。\n- 正文在本地提取，开始翻译时会发送到公网 API。扫描件请先用 OCR 添加文字层。导出会重新排版。\n\nWindows 64 位推荐绿色版 ZIP，完整解压后运行。单文件版请选择文件名以 onefile.exe 结尾的附件。",
+  "version": "2.7.1",
+  "build_id": 0,
+  "tag": "v2.7.1",
+  "name": "v2.7.1",
+  "page_url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/tag/v2.7.1",
+  "notes": "## IndexTranslate desktop v2.7.1\n\n- PDF 长文实时显示译文、原文字数和上限、已接收字数与耗时，首字返回前也能看到等待状态。\n- PDF 长文每段最多 12,000 字符，普通模型每段最多 2,400 字符。达到上限会提醒并自动分段。升级后保留已完成的译文，仅拆分超长未完成段落。\n- 批量工作台可单独暂停或继续一个 PDF 分段，其余段落继续翻译。暂停状态会保留到下次启动。恢复时从该段开头重译。\n- 修复双击译文无法编辑的问题。双击译文列可在多行编辑框校对，保存后同步到预览和导出。\n\nWindows 64 位推荐下载绿色版 ZIP 并完整解压。已安装「PDF 双语对照」1.1.1 的用户无需重复安装扩展。",
   "assets": [
     {
-      "name": "IndexTranslate-desktop-2.7.0-win64.zip",
-      "size": 65387083,
-      "sha256": "413d09497e0e80686aa3c4c50a86536e4ea211a5c35bdeb2b77b92969d5861db",
-      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.7.0/IndexTranslate-desktop-2.7.0-win64.zip"
+      "name": "IndexTranslate-desktop-2.7.1-win64.zip",
+      "size": 65394430,
+      "sha256": "02af5c6b31ea51a8c59aa4d02796ff407952046930bc996e22691e4b80b353b0",
+      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.7.1/IndexTranslate-desktop-2.7.1-win64.zip"
     },
     {
-      "name": "IndexTranslate-desktop-2.7.0-win64-onefile.exe",
-      "size": 63655824,
-      "sha256": "359aebb275290f53754555fc274c5207f9dd524ee15715db1987ad0914e4aa31",
-      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.7.0/IndexTranslate-desktop-2.7.0-win64-onefile.exe"
+      "name": "IndexTranslate-desktop-2.7.1-win64-onefile.exe",
+      "size": 63662161,
+      "sha256": "894aa39bf36248c0ab51bd052b55481dec70c16099a9ce01863fa019af976fe2",
+      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.7.1/IndexTranslate-desktop-2.7.1-win64-onefile.exe"
     }
   ]
 }

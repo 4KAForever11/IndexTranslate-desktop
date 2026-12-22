@@ -1,7 +1,9 @@
 """A document view over the batch queue. The same job stays editable in BatchPage."""
 from pathlib import Path
+from time import monotonic
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QTimer
+from PyQt6.QtGui import QTextCursor
 from PyQt6.QtWidgets import QFileDialog, QHBoxLayout, QVBoxLayout
 from qfluentwidgets import (ComboBox, FluentIcon, PlainTextEdit, PrimaryPushButton,
                             ProgressBar, PushButton, TitleLabel)
@@ -9,7 +11,8 @@ from qfluentwidgets import (ComboBox, FluentIcon, PlainTextEdit, PrimaryPushButt
 from ..core.config import LONG_MODEL, settings
 from ..core.languages import source_languages, target_languages
 from ..core.parsers import STATUS_DONE, STATUS_FAILED, parser_by_id
-from ..core.parsers.pdf_parser import PDF_ID, PDF_MIN_VERSION, needs_pdf_update
+from ..core.parsers.base import STATUS_PAUSED, STATUS_RUNNING
+from ..core.parsers.pdf_parser import PDF_ID, PDF_MIN_VERSION, needs_pdf_update, pdf_limit
 from .theme import MutedLabel, PageWidget, TextLabel
 
 
@@ -20,6 +23,11 @@ class PdfPage(PageWidget):
         self.batch = batch
         self.host = parent
         self.units = []
+        self._active = None
+        self._stream = ""
+        self._clock = QTimer(self)
+        self._clock.setInterval(1000)
+        self._clock.timeout.connect(self.update_status)
         self.setAcceptDrops(True)
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 20, 24, 18)
@@ -66,12 +74,15 @@ class PdfPage(PageWidget):
         root.addWidget(self.progress)
         view = QHBoxLayout()
         self.original, self.translation = PlainTextEdit(), PlainTextEdit()
-        for title, editor in (("原文", self.original), ("译文", self.translation)):
+        self.counter = MutedLabel("", size=12)
+        self.received = MutedLabel("", size=12)
+        for title, editor, label in (("原文", self.original, self.counter), ("译文", self.translation, self.received)):
             column = QVBoxLayout()
             column.addWidget(TextLabel(title))
             editor.setReadOnly(True)
             editor.setPlaceholderText("暂无文档" if editor is self.original else "等待翻译")
             column.addWidget(editor)
+            column.addWidget(label)
             view.addLayout(column, 1)
         root.addLayout(view, 1)
         footer = QHBoxLayout()
@@ -95,6 +106,8 @@ class PdfPage(PageWidget):
         batch.pdfFinished.connect(self.controls)
         batch.pdfStatus.connect(self.status)
         batch.changed.connect(self.refresh)
+        batch.runner.unitUpdated.connect(self.unit_changed)
+        batch.runner.pdfDelta.connect(self.append_delta)
         batch.runner.jobProgress.connect(self.progress_changed)
         batch.runner.jobFinished.connect(self.progress_changed)
         batch.runner.finished.connect(self.controls)
@@ -145,14 +158,18 @@ class PdfPage(PageWidget):
         job = self.batch.db.job(job_id) if job_id else None
         self.units = self.batch.db.units(job_id) if job else []
         self.model.setText(job["model"] if job else LONG_MODEL)
-        index = self.segments.currentIndex() if self.segments.property("job") == job_id else 0
+        same_job = self.segments.property("job") == job_id
+        index = self.segments.currentIndex() if same_job else 0
         self.segments.setProperty("job", job_id)
         self.segments.blockSignals(True)
         self.segments.clear()
         for i, unit in enumerate(self.units):
-            self.segments.addItem(f"{i + 1} / {len(self.units)}   {unit.location}")
+            suffix = " · 已暂停" if unit.status == STATUS_PAUSED else ""
+            self.segments.addItem(f"{i + 1} / {len(self.units)}   {unit.location}{suffix}")
         if self.units:
-            self.segments.setCurrentIndex(max(0, index))
+            if self._active and self._active[0] == job_id and not same_job:
+                index = self._active[1]
+            self.segments.setCurrentIndex(min(len(self.units) - 1, max(0, index)))
             self.batch._select_data(self.source, job["source_lang"])
             self.batch._select_data(self.target, job["target_lang"])
             done = sum(u.status == STATUS_DONE for u in self.units)
@@ -162,6 +179,12 @@ class PdfPage(PageWidget):
                        f"{sum(len(u.source_text) for u in self.units):,} 字   ·   已完成 {done}/{len(self.units)} 段")
             if skipped:
                 summary += f"   ·   {skipped} 页无可提取文字"
+            paused = sum(u.status == STATUS_PAUSED for u in self.units)
+            if paused:
+                summary += f"   ·   {paused} 段已暂停"
+            if job_id in self.batch.resplit and self.isVisible():
+                self.batch.resplit.discard(job_id)
+                self.batch.show_pdf_limit(pdf_limit(job["model"]), len(self.units))
             self.info.setText(summary)
             self.progress.setValue(int(100 * done / len(self.units)))
         elif not self.batch._pdf_worker:
@@ -177,7 +200,65 @@ class PdfPage(PageWidget):
         i = self.segments.currentIndex()
         unit = self.units[i] if 0 <= i < len(self.units) else None
         self.original.setPlainText(unit.source_text if unit else "")
-        self.translation.setPlainText((unit.error_msg or unit.translated_text) if unit else "")
+        live = self._active == (self.jobs.currentData(), i)
+        saved = (unit.error_msg or unit.translated_text) if unit else ""
+        self.translation.setPlainText(self._stream if live else saved)
+        if live:
+            self.translation.moveCursor(QTextCursor.MoveOperation.End)
+        count = len(unit.source_text) if unit else 0
+        limit = pdf_limit(self.model.text())
+        self.counter.setText(f"{count:,} 字 · 上限 {limit:,}" if count <= limit else f"{count:,} 字 · 历史分段")
+        self.update_status()
+
+    def update_status(self):
+        i = self.segments.currentIndex()
+        unit = self.units[i] if 0 <= i < len(self.units) else None
+        if self._active and self._active[0] == self.jobs.currentData():
+            index = self._active[1]
+            state = "正在接收译文" if self._stream else "等待首字"
+            elapsed = int(monotonic() - self._started)
+            self.received.setText(f"第 {index + 1} 段 · {state} · {len(self._stream):,} 字 · {elapsed} 秒")
+        elif unit and unit.status == STATUS_PAUSED:
+            self.received.setText("此段已暂停")
+        elif unit and unit.status == STATUS_FAILED:
+            self.received.setText("翻译失败")
+        else:
+            self.received.setText(f"{len(unit.translated_text):,} 字 · 翻译完成" if unit and unit.status == STATUS_DONE
+                                  else "0 字 · 等待翻译")
+
+    def unit_changed(self, job_id, index, status, _text):
+        if self.batch._jobs.get(job_id, {}).get("parser_id") != "pdf":
+            return
+        if status == STATUS_RUNNING:
+            self._active = (job_id, index)
+            self._stream = ""
+            self._started = monotonic()
+            self._clock.start()
+            if job_id == self.jobs.currentData():
+                self.segments.setCurrentIndex(index)
+                self.preview()
+                self.controls()
+        elif self._active == (job_id, index):
+            self._clock.stop()
+            self._active = None
+            self._stream = ""
+
+    def append_delta(self, job_id, index, text):
+        if self._active != (job_id, index):
+            return
+        self._stream += text
+        if job_id != self.jobs.currentData():
+            return
+        self.update_status()
+        if index != self.segments.currentIndex():
+            return
+        bar = self.translation.verticalScrollBar()
+        follow = bar.maximum() - bar.value() <= 2
+        cursor = self.translation.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(text)
+        if follow:
+            bar.setValue(bar.maximum())
 
     def progress_changed(self, job_id, *_):
         if self.jobs.currentData() == job_id:
@@ -194,11 +275,14 @@ class PdfPage(PageWidget):
         self.extension.setVisible(not ready)
         self.open_button.setEnabled(ready and not self.batch._pdf_worker)
         complete = loaded and all(u.status == STATUS_DONE for u in self.units)
-        self.source.setEnabled(not loaded or all(u.status == "pending" for u in self.units) and not busy)
+        self.source.setEnabled(not loaded or all(u.status in ("pending", STATUS_PAUSED) for u in self.units) and not busy)
         self.target.setEnabled(self.source.isEnabled())
-        self.start.setEnabled(loaded and not complete and not busy and not self.batch._pdf_worker)
+        runnable = any(u.status not in (STATUS_DONE, STATUS_PAUSED) for u in self.units)
+        self.start.setEnabled(runnable and not busy and not self.batch._pdf_worker)
         if complete:
             self.start.setText("翻译完成")
+        elif loaded and not runnable:
+            self.start.setText("已暂停")
         elif busy and self.batch.runner.current_job == self.jobs.currentData():
             self.start.setText("翻译中")
         else:
@@ -213,6 +297,7 @@ class PdfPage(PageWidget):
             self.batch.db.set_languages(job_id, self.source.currentData(), self.target.currentData())
             self.batch.reload_jobs()
         self.batch.start(only=job_id)
+        self.received.setText("已排队 · 等待首字")
         self.controls()
 
     def review(self):

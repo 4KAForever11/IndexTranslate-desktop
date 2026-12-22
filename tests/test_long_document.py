@@ -133,15 +133,25 @@ class LongDocumentTests(unittest.TestCase):
 
     def test_pdf_page_groups(self):
         parser = parser_for("test.pdf")
-        client = self.client("x"*8000, "", "y"*20000, "z"*21000)
+        client = self.client("x"*8000, "", "y"*3900, "z"*11000)
         units = parser.parse(["test.pdf"], client=client, model=LONG_MODEL)
         self.assertEqual(len(units), 2)
         self.assertEqual(units[0].meta["last"], 3)
         self.assertEqual(units[0].meta["empty_pages"], [2])
         self.assertEqual(units[1].meta["first"], 4)
+        self.assertTrue(all(len(u.source_text) <= 12000 for u in units))
         self.assertGreater(len(parser.parse(["test.pdf"], client=client, model=DEFAULT_MODEL)), 2)
         with self.assertRaises(ValueError):
             parser.export([], units, "never.pdf")
+
+    def test_pdf_hard_limit(self):
+        parser = parser_for("test.pdf")
+        for size in (11999, 12000, 12001, 48000):
+            text = "字" * size
+            units = parser.parse(["test.pdf"], client=self.client(text), model=LONG_MODEL)
+            self.assertEqual(len(units), (size + 11999) // 12000)
+            self.assertEqual("".join(u.source_text for u in units), text)
+            self.assertTrue(all(len(u.source_text) <= 12000 for u in units))
 
     def test_pdf_without_text(self):
         parser = parser_for("test.pdf")

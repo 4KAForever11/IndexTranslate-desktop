@@ -16,6 +16,7 @@ from typing import Any, Iterable, Optional
 from ..parsers.base import (
     STATUS_DONE,
     STATUS_FAILED,
+    STATUS_PAUSED,
     STATUS_PENDING,
     STATUS_RUNNING,
     STATUS_SKIPPED,
@@ -146,7 +147,7 @@ class BatchJobDB:
         with self._lock, self._conn:
             self._conn.execute(
                 "UPDATE batch_jobs SET source_lang=?,target_lang=? WHERE job_id=? AND NOT EXISTS "
-                "(SELECT 1 FROM batch_units WHERE job_id=? AND status!='pending')",
+                "(SELECT 1 FROM batch_units WHERE job_id=? AND status NOT IN ('pending', 'paused'))",
                 (source, target, job_id, job_id),
             )
 
@@ -189,6 +190,24 @@ class BatchJobDB:
             self._conn.commit()
 
     # ------------------------------------------------------------------ units
+    def split_old_pdfs(self) -> set[str]:
+        from ..parsers.pdf_parser import pdf_limit, split_unfinished
+
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT j.job_id, j.model, MAX(length(u.source_text)) AS longest "
+                "FROM batch_jobs j JOIN batch_units u ON j.job_id=u.job_id "
+                "WHERE j.parser_id='pdf' AND u.status!=? GROUP BY j.job_id", (STATUS_DONE,)
+            ).fetchall()
+        changed = set()
+        for row in rows:
+            limit = pdf_limit(row["model"])
+            if row["longest"] > limit:
+                job_id = row["job_id"]
+                self.add_units(job_id, split_unfinished(self.units(job_id), limit))
+                changed.add(job_id)
+        return changed
+
     def add_units(self, job_id: str, units: Iterable[TranslationUnit]) -> int:
         rows = []
         for unit in units:
@@ -206,7 +225,7 @@ class BatchJobDB:
                     unit.warn or "",
                 )
             )
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.executemany(
                 "INSERT OR REPLACE INTO batch_units (job_id, unit_index, source_text,"
                 " image_path, context_hint, meta_json, translated_text, status, error_msg,"
@@ -308,7 +327,7 @@ class BatchJobDB:
                 "SELECT status, COUNT(*) AS n FROM batch_units WHERE job_id = ? GROUP BY status",
                 (job_id,),
             ).fetchall()
-        result = {status: 0 for status in (STATUS_PENDING, STATUS_RUNNING, STATUS_DONE, STATUS_FAILED, STATUS_SKIPPED)}
+        result = {status: 0 for status in (STATUS_PENDING, STATUS_RUNNING, STATUS_DONE, STATUS_FAILED, STATUS_SKIPPED, STATUS_PAUSED)}
         for row in rows:
             result[str(row["status"])] = int(row["n"])
         total = sum(result.values())
@@ -327,6 +346,7 @@ class BatchJobDB:
             "failed": failed,
             "pending": result[STATUS_PENDING],
             "running": result[STATUS_RUNNING],
+            "paused": result[STATUS_PAUSED],
             "skipped": result[STATUS_SKIPPED],
         }
 

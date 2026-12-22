@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 
-from PyQt6.QtCore import QSize, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QSize, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QColor, QImageReader, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -30,6 +30,7 @@ from qfluentwidgets import (
     InfoBar,
     InfoBarPosition,
     MessageBox,
+    MessageBoxBase,
     PlainTextEdit,
     PrimaryPushButton,
     PushButton,
@@ -42,7 +43,7 @@ from qfluentwidgets import (
 from ..core import settings
 from ..core.batch import BatchJobDB, BatchJobRunner
 from ..core.config import DEFAULT_MODEL, LONG_MODEL, MODEL_IDS, data_dir, model_label
-from ..core.parsers.pdf_parser import PDF_ID, PDF_MIN_VERSION, needs_pdf_update
+from ..core.parsers.pdf_parser import PDF_ID, PDF_MIN_VERSION, needs_pdf_update, pdf_limit
 from ..core.glossary_db import DEFAULT_GROUP
 from ..core.i18n import t as tr
 from ..core.parsers.image_batch_parser import export_review, read_review
@@ -59,6 +60,7 @@ from ..core.parsers.base import (
     STATUS_DONE,
     STATUS_FAILED,
     STATUS_PENDING,
+    STATUS_PAUSED,
     STATUS_RUNNING,
     STATUS_SKIPPED,
     TranslationUnit,
@@ -230,6 +232,7 @@ class BatchPage(PageWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.db = BatchJobDB(Path(data_dir()) / "jobs.db")
+        self.resplit = self.db.split_old_pdfs()
         self.runner = BatchJobRunner(self.db, self)
         self._cards: dict[str, JobCard] = {}
         self._jobs: dict[str, dict] = {}
@@ -267,7 +270,7 @@ class BatchPage(PageWidget):
         outer.addLayout(header)
 
         subtitle = MutedLabel(
-            "拖入多张截图或 .srt / .md / .txt / .json 文档：每个文件（或一批图片）成为一个任务，"
+            "拖入多张截图或 PDF / SRT / MD / TXT / JSON 文档，每个文件（或一批图片）成为一个任务，"
             "边翻边存盘，中途退出也能接着翻；代码块与占位符会原样保留。",
             size=12,
         )
@@ -420,16 +423,16 @@ class BatchPage(PageWidget):
             from PyQt6.QtWidgets import QTableWidget as _Table  # type: ignore
 
         table = _Table(self)
-        table.setColumnCount(4)
-        table.setHorizontalHeaderLabels(["位置", "原文 / 图片", "译文", "状态"])
-        for column in range(4):
+        table.setColumnCount(5)
+        table.setHorizontalHeaderLabels(["位置", "原文 / 图片", "译文", "状态", "分段"])
+        for column in range(5):
             item = table.horizontalHeaderItem(column)
             if item is not None:
                 item.setTextAlignment(_ALIGN_LEFT)
         table.verticalHeader().setVisible(False)
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         if hasattr(table, "setBorderRadius"):
             table.setBorderRadius(10)
         table.setWordWrap(False)
@@ -443,7 +446,9 @@ class BatchPage(PageWidget):
         head.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         table.setColumnWidth(0, 170)
         table.setColumnWidth(3, 92)
-        table.itemChanged.connect(self._on_item_changed)
+        head.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        table.setColumnWidth(4, 56)
+        table.cellDoubleClicked.connect(self._edit_translation)
         return table
 
     # ------------------------------------------------------------------ choices
@@ -622,6 +627,14 @@ class BatchPage(PageWidget):
         self.reload_jobs()
         self.changed.emit()
         self.pdfAdded.emit(job_id)
+        limit = pdf_limit(options["model"])
+        if len(units) > 1 or len(units[0].source_text) == limit:
+            self.show_pdf_limit(limit, len(units))
+
+    def show_pdf_limit(self, limit, count):
+        message = f"每段上限 {limit:,} 字，已自动分为 {count} 段。" if count > 1 else f"本段已达到 {limit:,} 字上限。"
+        InfoBar.info(title="PDF 分段提醒", content=message, duration=4500,
+                     position=InfoBarPosition.BOTTOM_RIGHT, parent=self.window())
 
     def _pdf_finished(self):
         self._pdf_worker.deleteLater()
@@ -681,6 +694,9 @@ class BatchPage(PageWidget):
             self.runner.enqueue(job_id)
             queued += 1
         if not queued:
+            if any(self.db.counts(j)["paused"] for j in self._jobs if not only or j == only):
+                self._warn("分段已暂停", "点击分段旁的继续按钮恢复翻译。")
+                return
             self._warn("已经全部完成", "如需重翻，先点「重试失败」，或清空后重新添加。")
             return
         self._queued += queued
@@ -824,6 +840,7 @@ class BatchPage(PageWidget):
 
     def _render_units(self) -> None:
         visible = self._visible_units()
+        self.table.setColumnHidden(4, self._jobs.get(self._selected, {}).get("parser_id") != "pdf")
         self._loading = True
         self.table.setRowCount(len(visible))
         for row, unit in enumerate(visible):
@@ -835,6 +852,7 @@ class BatchPage(PageWidget):
         block = self.table.blockSignals(True)
         try:
             location = QTableWidgetItem(unit.location)
+            location.setFlags(location.flags() & ~Qt.ItemFlag.ItemIsEditable)
             location.setTextAlignment(_ALIGN_LEFT)
             location.setToolTip(unit.location)
             self.table.setItem(row, 0, location)
@@ -861,17 +879,56 @@ class BatchPage(PageWidget):
             elif unit.warn:
                 status_item.setToolTip(unit.warn)
             self.table.setItem(row, 3, status_item)
+            self.table.removeCellWidget(row, 4)
+            if self._jobs.get(self._selected, {}).get("parser_id") == "pdf" and unit.status != STATUS_DONE:
+                paused = unit.status == STATUS_PAUSED
+                button = ToolButton(FluentIcon.PLAY if paused else FluentIcon.PAUSE)
+                button.setToolTip("继续此段（从段首重译）" if paused else "暂停此段，其他段继续翻译")
+                button.setAccessibleName("继续此段" if paused else "暂停此段")
+                button.clicked.connect(lambda _, job=self._selected, i=unit.unit_index:
+                                       self.toggle_segment(job, i))
+                self.table.setCellWidget(row, 4, button)
         finally:
             self.table.blockSignals(block)
 
-    def _on_item_changed(self, item: QTableWidgetItem) -> None:
-        if self._loading or item.column() != 2 or not self._selected:
+    def toggle_segment(self, job_id, index):
+        unit = self.db.unit(job_id, index)
+        if not unit:
             return
+        resume = unit.status == STATUS_PAUSED
+        if not self.runner.set_unit_paused(job_id, index, not resume):
+            return
+        if resume:
+            self._queued += 1
+            self.runner.enqueue(job_id, {index})
+        self._counts[job_id] = self.db.counts(job_id)
+        self._refresh_actions()
+        self.changed.emit()
+
+    def _edit_translation(self, row, column):
         visible = self._visible_units()
-        if item.row() >= len(visible):
+        if column != 2 or not self._selected or not 0 <= row < len(visible):
             return
-        unit = visible[item.row()]
-        text = item.text().strip()
+        job_id = self._selected
+        unit = visible[row]
+        if unit.status == STATUS_SKIPPED:
+            return
+        if self._queued and unit.status not in (STATUS_DONE, STATUS_PAUSED):
+            self._warn("此段在队列中", "请暂停此段或等它翻译完成后再编辑。")
+            return
+        dialog = MessageBoxBase(self.window())
+        dialog.viewLayout.addWidget(TextLabel("修改译文", size=18, bold=True))
+        dialog.viewLayout.addWidget(MutedLabel(unit.location))
+        editor = PlainTextEdit(dialog)
+        editor.setMinimumSize(460, 220)
+        editor.setPlainText(unit.translated_text)
+        dialog.viewLayout.addWidget(editor)
+        dialog.yesButton.setText("保存")
+        dialog.cancelButton.setText("取消")
+        editor.setFocus()
+        if not dialog.exec() or self._selected != job_id:
+            return
+        text = editor.toPlainText().strip()
         if text == unit.translated_text:
             return
         mapping = unit.meta.get("mapping") or {}
@@ -888,18 +945,15 @@ class BatchPage(PageWidget):
             warn=warn,
             error_msg="",
         )
-        unit.warn = warn
-        unit.status = STATUS_DONE if text else STATUS_PENDING
-        unit.error_msg = ""
-        unit.translated_text = text
         self._counts[self._selected] = self.db.counts(self._selected)
+        self._units = self.db.units(self._selected)
         card = self._cards.get(self._selected)
         if card is not None:
             card.set_counts(self._counts[self._selected])
         self._update_count_label()
         self._refresh_actions()
-        # Qt still owns the active editor during itemChanged.
-        QTimer.singleShot(0, self._render_units)
+        self._render_units()
+        self.changed.emit()
 
     def _set_filter(self, key: str) -> None:
         self._filter = key
@@ -913,8 +967,11 @@ class BatchPage(PageWidget):
             return
         done = sum(1 for u in self._units if u.status == STATUS_DONE)
         failed = sum(1 for u in self._units if u.status == STATUS_FAILED)
+        paused = sum(1 for u in self._units if u.status == STATUS_PAUSED)
         warn = sum(1 for u in self._units if u.warn)
         text = f"{done}/{len(self._units)} 已完成"
+        if paused:
+            text += f" · {paused} 已暂停"
         if failed:
             text += f" · {failed} 失败"
         if warn:
@@ -994,8 +1051,6 @@ class BatchPage(PageWidget):
         self.warn_button.setVisible(not images and any(u.warn for u in self._units))
         self.warn_button.setEnabled(not busy)
         self.retry_button.setEnabled(bool(self._selected) and not busy)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers if busy
-                                   else QAbstractItemView.EditTrigger.DoubleClicked)
         self.export_button.setEnabled(bool(self._selected))
 
     def _warn(self, title: str, content: str) -> None:

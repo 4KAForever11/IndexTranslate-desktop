@@ -20,8 +20,10 @@ STATUS_RUNNING = "running"
 STATUS_DONE = "done"
 STATUS_FAILED = "failed"
 STATUS_SKIPPED = "skipped"
+STATUS_PAUSED = "paused"
 
 ALL_STATUSES = (
+    STATUS_PAUSED,
     STATUS_PENDING,
     STATUS_RUNNING,
     STATUS_DONE,
@@ -30,6 +32,7 @@ ALL_STATUSES = (
 )
 
 STATUS_TEXT = {
+    STATUS_PAUSED: "已暂停",
     STATUS_PENDING: "待翻译",
     STATUS_RUNNING: "翻译中",
     STATUS_DONE: "已完成",

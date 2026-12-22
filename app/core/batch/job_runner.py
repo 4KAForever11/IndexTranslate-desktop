@@ -19,13 +19,16 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from ..config import LONG_MODEL, settings
 from ..image_utils import prepare_image
+from ..http_client import ResponseHandle
 from ..models import EngineError, TranslateRequest
 from ..parsers import Guard
 from ..parsers.base import (
     STATUS_DONE,
     STATUS_FAILED,
+    STATUS_PAUSED,
     STATUS_PENDING,
     STATUS_RUNNING,
+    STATUS_SKIPPED,
     TranslationUnit,
 )
 from ..pipeline import get_pipeline
@@ -38,6 +41,7 @@ class BatchJobRunner(QThread):
     """单线程串行队列（并发交给底座限流器处理，这里不再叠加线程）。"""
 
     unitUpdated = pyqtSignal(str, int, str, str)  # job_id, unit_index, status, text
+    pdfDelta = pyqtSignal(str, int, str)
     jobProgress = pyqtSignal(str, int, int, int)  # job_id, done, failed, total
     jobStarted = pyqtSignal(str)
     jobFinished = pyqtSignal(str)
@@ -52,6 +56,10 @@ class BatchJobRunner(QThread):
         self._resume = threading.Event()
         self._resume.set()
         self._cancel = threading.Event()
+        self._unit_lock = threading.Lock()
+        self._active = None
+        self._handle = None
+        self.finished.connect(self._restart_if_queued)
         self._current_job = ""
 
     # -------------------------------------------------------------- public API
@@ -61,6 +69,26 @@ class BatchJobRunner(QThread):
         self._queue.put((job_id, indices))
         if not self.isRunning():
             self.start()
+
+    def _restart_if_queued(self):
+        if not self._stop.is_set() and not self.isRunning() and not self._queue.empty():
+            self.start()
+
+    def set_unit_paused(self, job_id, index, paused):
+        with self._unit_lock:
+            unit = self._db.unit(job_id, index)
+            if not unit or unit.status in (STATUS_DONE, STATUS_SKIPPED) or (unit.status == STATUS_PAUSED) == paused:
+                return False
+            status = STATUS_PAUSED if paused else STATUS_PENDING
+            self._db.update_unit(job_id, index, status=status, error_msg="")
+            handle = None
+            if paused and self._active == (job_id, index):
+                self._cancel.set()
+                handle = self._handle
+        if handle:
+            handle.cancel()
+        self.unitUpdated.emit(job_id, index, status, "")
+        return True
 
     def pause(self) -> None:
         self._resume.clear()
@@ -81,6 +109,9 @@ class BatchJobRunner(QThread):
         """取消当前请求并结束线程；未完成单元留在 pending，可继续。"""
         self._stop.set()
         self._cancel.set()
+        handle = self._handle
+        if handle:
+            handle.cancel()
         self._resume.set()
         if self.isRunning():
             self.wait(wait_ms)
@@ -112,7 +143,7 @@ class BatchJobRunner(QThread):
         pending = (self._db.pending_units(job_id) if indices is None else
                    [u for u in self._db.units(job_id) if u.unit_index in indices])
         if not pending:
-            self._db.set_status(job_id, "done")
+            self._db.set_status(job_id, STATUS_PENDING if self._db.counts(job_id)["paused"] else "done")
             self.jobFinished.emit(job_id)
             return
 
@@ -131,7 +162,7 @@ class BatchJobRunner(QThread):
             counts = self._db.counts(job_id)
             self.jobProgress.emit(job_id, counts["done"], counts["failed"], counts["total"])
 
-        stopped = self._stop.is_set() or counts["pending"] or counts["running"]
+        stopped = self._stop.is_set() or counts["pending"] or counts["running"] or counts["paused"]
         self._db.set_status(job_id, STATUS_PENDING if stopped else "done")
         self.jobFinished.emit(job_id)
         self._current_job = ""
@@ -148,15 +179,31 @@ class BatchJobRunner(QThread):
     def _translate_unit(self, job: dict[str, Any], unit: TranslationUnit) -> None:
         job_id = str(job["job_id"])
         index = int(unit.unit_index)
-        self._db.update_unit(job_id, index, status=STATUS_RUNNING, error_msg="")
-        self.unitUpdated.emit(job_id, index, STATUS_RUNNING, "")
+        pdf = job.get("parser_id") == "pdf"
+        with self._unit_lock:
+            # The queue snapshot can predate a pause, resume or manual edit.
+            current = self._db.unit(job_id, index)
+            if not current or current.status == STATUS_PAUSED or (pdf and current.status == STATUS_DONE):
+                return
+            if self._stop.is_set():
+                return
+            self._active = (job_id, index)
+            self._cancel = threading.Event()
+            self._handle = ResponseHandle()
+            self._db.update_unit(job_id, index, status=STATUS_RUNNING, error_msg="")
+            self.unitUpdated.emit(job_id, index, STATUS_RUNNING, "")
 
         try:
-            request = self._build_request(job, unit)
+            request = self._build_request(job, current)
+            request.extra["handle"] = self._handle
             pieces: list[str] = []
             for chunk in get_pipeline().execute_stream(request, self._cancel):
+                if self._cancel.is_set():
+                    break
                 if chunk.delta:
                     pieces.append(chunk.delta)
+                    if pdf:
+                        self.pdfDelta.emit(job_id, index, chunk.delta)
             text = "".join(pieces).strip()
             if self._cancel.is_set():
                 raise EngineError("已取消")
@@ -171,22 +218,22 @@ class BatchJobRunner(QThread):
                 if invalid:
                     warn = f"占位符可能被改动：{'、'.join(invalid)}"
 
-            self._db.update_unit(
-                job_id, index, status=STATUS_DONE, translated_text=text, warn=warn, error_msg=""
-            )
-            self.unitUpdated.emit(job_id, index, STATUS_DONE, text)
+            status, message = STATUS_DONE, text
         except EngineError as exc:
-            if self._cancel.is_set():
-                self._db.update_unit(job_id, index, status=STATUS_PENDING, error_msg="")
-                self.unitUpdated.emit(job_id, index, STATUS_PENDING, "")
-                return
-            self._db.update_unit(job_id, index, status=STATUS_FAILED, error_msg=exc.message)
-            self.unitUpdated.emit(job_id, index, STATUS_FAILED, exc.message)
+            status, message = STATUS_FAILED, exc.message
         except Exception as exc:  # 坏图 / 编码错误都不能拖垮整个队列
-            self._db.update_unit(
-                job_id, index, status=STATUS_FAILED, error_msg=f"{type(exc).__name__}: {exc}"
-            )
-            self.unitUpdated.emit(job_id, index, STATUS_FAILED, str(exc))
+            status, message = STATUS_FAILED, f"{type(exc).__name__}: {exc}"
+        with self._unit_lock:
+            self._active = self._handle = None
+            if self._cancel.is_set():
+                if self._db.unit(job_id, index).status != STATUS_RUNNING:
+                    return
+                status, message = STATUS_PENDING, ""
+            if status == STATUS_DONE:
+                self._db.update_unit(job_id, index, status=status, translated_text=text, warn=warn, error_msg="")
+            else:
+                self._db.update_unit(job_id, index, status=status, error_msg=message)
+            self.unitUpdated.emit(job_id, index, status, message)
 
     def _build_request(self, job: dict[str, Any], unit: TranslationUnit) -> TranslateRequest:
         instruction = self._instruction_for(job, unit)
@@ -194,7 +241,10 @@ class BatchJobRunner(QThread):
         # 送翻的是「占位符保护后」的文本（source_text 留给展示与导出）。
         text = str(unit.meta.get("protected") or unit.source_text or "")
         if job.get("parser_id") == "pdf":
-            from ..parsers.pdf_parser import translation_text
+            from ..parsers.pdf_parser import pdf_limit, translation_text
+            limit = pdf_limit(job.get("model"))
+            if len(text) > limit:
+                raise EngineError(f"本段超过 {limit:,} 字上限，请重新分段。")
             text = translation_text(text)
         if unit.is_image:
             image_b64 = self._image_payload(unit)
@@ -208,7 +258,7 @@ class BatchJobRunner(QThread):
             model=str(job.get("model") or settings.get("model") or ""),
             glossary_group=job.get("glossary_group"),
             use_cache=not unit.warn,
-            stream=job.get("model") == LONG_MODEL,
+            stream=job.get("parser_id") == "pdf" or job.get("model") == LONG_MODEL,
             scene="document",
             extra={"timeout": float(settings.get("timeout", 120) or 120)},
         )

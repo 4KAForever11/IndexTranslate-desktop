@@ -13,6 +13,7 @@ from pathlib import Path
 from PyQt6.QtCore import QCoreApplication
 
 from app.core.batch import BatchJobDB, BatchJobRunner
+from app.core.config import LONG_MODEL
 from app.core.batch import job_runner as runner_module
 from app.core.models import EngineError, TranslateChunk
 from app.core.parsers.base import (
@@ -145,6 +146,70 @@ class RunnerTests(unittest.TestCase):
         job_id = self.db.create_job(title="j", parser_id="markdown", files=["a.md"], model="Index-Translate-9B")
         self.db.add_units(job_id, _units(count))
         return job_id
+
+    def _pdf(self, units):
+        job = self.db.create_job(title="pdf", parser_id="pdf", files=["test.pdf"], model=LONG_MODEL)
+        self.db.add_units(job, units)
+        return job
+
+    def test_upgrade_only_unfinished_segments(self):
+        units = _units(2)
+        units[0].source_text = "a" * 24001
+        units[1].source_text = "b" * 14000
+        units[1].status = STATUS_DONE
+        units[1].translated_text = "人工校对"
+        job = self._pdf(units)
+        self.assertEqual(self.db.split_old_pdfs(), {job})
+        updated = self.db.units(job)
+        self.assertEqual([len(u.source_text) for u in updated], [12000, 12000, 1, 14000])
+        self.assertEqual(updated[-1].translated_text, "人工校对")
+        self.assertEqual(self.db.split_old_pdfs(), set())
+
+    def test_pause_stream_skips_only_active_segment(self):
+        class SlowFirst(FakePipeline):
+            def execute_stream(self, request, cancel_event):
+                if not self.calls:
+                    self.calls.append(request)
+                    yield TranslateChunk(delta="partial")
+                    cancel_event.wait(4)
+                    return
+                yield from super().execute_stream(request, cancel_event)
+
+        job = self._pdf(_units(2))
+        fake = self._install(SlowFirst())
+        runner = BatchJobRunner(self.db)
+        self.addCleanup(runner.stop)
+        received = []
+        runner.pdfDelta.connect(lambda *args: received.append(args))
+        runner.enqueue(job)
+        self.assertTrue(_pump(lambda: bool(received)))
+        self.assertEqual(received[0], (job, 0, "partial"))
+        self.assertTrue(fake.calls[0].stream)
+        self.assertTrue(runner.set_unit_paused(job, 0, True))
+        self.assertTrue(runner.wait(3000))
+        self.assertEqual(self.db.unit(job, 0).translated_text, "")
+        self.assertEqual(self.db.counts(job)["paused"], 1)
+        self.assertEqual(self.db.unit(job, 1).status, STATUS_DONE)
+        self.assertFalse(runner.set_unit_paused(job, 1, True))
+        self.assertTrue(runner.set_unit_paused(job, 0, False))
+        runner.enqueue(job, {0})
+        self.assertTrue(runner.wait(3000))
+        self.assertEqual(self.db.counts(job)["done"], 2)
+        self.assertEqual([r.text for r in fake.calls], ["line 1", "line 2", "line 1"])
+
+    def test_paused_segment_survives_restart(self):
+        job = self._pdf(_units(3))
+        fake = self._install(FakePipeline())
+        runner = BatchJobRunner(self.db)
+        self.assertTrue(runner.set_unit_paused(job, 1, True))
+        reopened = BatchJobDB(self.db.path)
+        self.addCleanup(reopened.close)
+        next_runner = BatchJobRunner(reopened)
+        next_runner.enqueue(job)
+        self.assertTrue(next_runner.wait(3000))
+        self.assertEqual([r.text for r in fake.calls], ["line 1", "line 3"])
+        self.assertEqual(reopened.counts(job)["paused"], 1)
+        self.assertEqual(reopened.job(job)["status"], STATUS_PENDING)
 
     def test_resume_skips_finished_units(self) -> None:
         job_id = self._job(20)

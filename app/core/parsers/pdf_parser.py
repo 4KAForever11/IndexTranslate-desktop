@@ -1,17 +1,37 @@
 """Extract locally through the PDF sidecar and reflow long translations for print."""
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 import unicodedata
 
 from ..config import LONG_MODEL
 from ..extensions.manifest import version_tuple
-from ..long_text import DOCUMENT_CHARS
 from .base import BaseDocumentParser, STATUS_DONE, TranslationUnit
 from .markdown_parser import _split_text
 
 PDF_ID = "ext-pdf-bilingual"
 PDF_MIN_VERSION = "1.1.1"
+
+
+def pdf_limit(model: str) -> int:
+    return 12000 if model == LONG_MODEL else 2400
+
+
+def split_unfinished(units, limit):
+    """Keep reviewed translations intact when upgrading a pre-2.7.1 queue."""
+    result = []
+    for unit in units:
+        if len(unit.source_text) <= limit or unit.status == STATUS_DONE:
+            result.append(replace(unit, unit_index=len(result)))
+            continue
+        parts = _split_text(unit.source_text, limit)
+        for i, text in enumerate(parts):
+            meta = dict(unit.meta, location=f"{unit.location} · {i + 1}/{len(parts)}")
+            if i:
+                meta["empty_pages"] = []
+            result.append(replace(unit, unit_index=len(result), source_text=text, meta=meta))
+    return result
 
 
 def needs_pdf_update(runtime):
@@ -40,7 +60,7 @@ class PdfParser(BaseDocumentParser):
         for path in file_paths:
             data = client.call("extract", {"path": str(path)}, timeout=180)
             pages = data.get("pages", [])
-            limit = DOCUMENT_CHARS if model == LONG_MODEL else 2400
+            limit = pdf_limit(model)
             chunks = []
             missing = []
             for page in pages:
