@@ -12,6 +12,8 @@ module, so there is exactly one place that knows:
 from __future__ import annotations
 
 import json
+import os
+import ssl
 import threading
 from typing import Any, Iterator
 
@@ -67,6 +69,21 @@ def timeout_for(seconds: float) -> httpx.Timeout:
     return httpx.Timeout(connect=10.0, read=seconds, write=30.0, pool=10.0)
 
 
+_tls_lock = threading.Lock()
+_default_tls: ssl.SSLContext | None = None
+
+
+def _tls_context() -> ssl.SSLContext:
+    # Custom trust stores can change while running. Only share the bundled roots.
+    if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
+        return httpx.create_ssl_context(trust_env=True)
+    global _default_tls
+    with _tls_lock:
+        if _default_tls is None:
+            _default_tls = httpx.create_ssl_context(trust_env=False)
+        return _default_tls
+
+
 def new_client(timeout: float) -> httpx.Client:
     """Build a client, tolerating broken proxy environment variables.
 
@@ -74,7 +91,7 @@ def new_client(timeout: float) -> httpx.Client:
     ``::1``), which raises ``InvalidURL`` at construction time. The translation
     endpoint is a public domestic service, so connecting directly is right.
     """
-    kwargs = {"timeout": timeout_for(timeout), "follow_redirects": True}
+    kwargs = {"timeout": timeout_for(timeout), "follow_redirects": True, "verify": _tls_context()}
     try:
         return httpx.Client(trust_env=True, **kwargs)
     except Exception:

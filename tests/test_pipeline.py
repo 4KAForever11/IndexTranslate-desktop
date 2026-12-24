@@ -8,12 +8,15 @@ decision and the rate limiter are exercised exactly as they run in the app.
 from __future__ import annotations
 
 import json
+import os
+import ssl
 import sys
 import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -21,6 +24,7 @@ import call_api  # reference implementation, parity baseline
 
 from app.core.cache_db import TranslationCacheDB
 from app.core.engines import EngineRegistry, IndexTranslateEngine
+from app.core.http_client import new_client
 from app.core.models import RetryableEngineError, TranslateChunk, TranslateRequest
 from app.core.pipeline import TranslationPipeline
 from app.core.rate_limiter import RateLimiter
@@ -98,6 +102,11 @@ class _FlakyHandler(BaseHTTPRequestHandler):
                 time.sleep(self.delay)
 
             mode = type(self).mode
+            if mode == "slow_primary" and "35B" in model:
+                time.sleep(0.6)
+            if mode == "gateway_timeout" and "35B" in model:
+                self._json(504, {"error": {"message": "gateway timeout"}})
+                return
             if mode == "429_then_ok" and "35B" in model:
                 self._json(
                     429,
@@ -209,8 +218,44 @@ class PromptParityAtEngineLevelTests(unittest.TestCase):
         self.assertEqual(max_tokens, 2048)
 
 
+class ClientSetupTests(unittest.TestCase):
+    def test_repeated_clients_do_not_reload_default_roots(self) -> None:
+        with patch.dict(os.environ, {"SSL_CERT_FILE": "", "SSL_CERT_DIR": ""}):
+            with new_client(10) as first:
+                first.cookies.set("session", "private")
+            with patch("ssl.create_default_context", wraps=ssl.create_default_context) as load:
+                with new_client(30) as second:
+                    self.assertIsNone(second.cookies.get("session"))
+                    self.assertEqual(second.timeout.read, 30)
+                self.assertEqual(load.call_count, 0)
+
+    def test_custom_roots_are_still_loaded_after_default(self) -> None:
+        with patch.dict(os.environ, {"SSL_CERT_FILE": "", "SSL_CERT_DIR": ""}):
+            with new_client(10):
+                pass
+            os.environ["SSL_CERT_FILE"] = str(Path(__file__).with_name("missing.pem"))
+            with self.assertRaises(FileNotFoundError):
+                new_client(10)
+
+
 class FallbackTests(_PipelineBase):
     mode = "429_then_ok"
+
+    def test_read_timeout_advances_without_waiting_twice(self) -> None:
+        self.handler.mode = "slow_primary"
+        pipeline = self.make_pipeline(chain=[("index_translate", "Index-Translate-9B")])
+        req = self.request()
+        req.extra["timeout"] = 0.2
+        chunks = list(pipeline.execute_stream(req))
+        self.assertEqual("".join(chunk.delta for chunk in chunks), "Hello world")
+        self.assertEqual(self.handler.calls, ["Index-Translate-35B-A3B", "Index-Translate-9B"])
+
+    def test_gateway_timeout_advances_without_waiting_twice(self) -> None:
+        self.handler.mode = "gateway_timeout"
+        pipeline = self.make_pipeline(chain=[("index_translate", "Index-Translate-9B")])
+        chunks = list(pipeline.execute_stream(self.request()))
+        self.assertEqual("".join(chunk.delta for chunk in chunks), "Hello world")
+        self.assertEqual(self.handler.calls, ["Index-Translate-35B-A3B", "Index-Translate-9B"])
 
     def test_429_skips_primary_on_next_request(self) -> None:
         pipeline = self.make_pipeline(chain=[("index_translate", "Index-Translate-9B")])

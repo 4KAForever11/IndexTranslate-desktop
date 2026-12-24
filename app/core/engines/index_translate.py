@@ -9,9 +9,10 @@ Behaviour worth knowing:
 
 * ``chat_template_kwargs.enable_thinking`` is always ``False``. With thinking
   on, the model's chain-of-thought can replace the translation entirely.
-* A transient failure (429 / 5xx / timeout) is retried **once** for this model,
+* A transient failure (e.g. 502) is retried **once** for this model,
   but only while nothing has been emitted. If tokens already reached the user,
-  the error propagates: silently restarting would duplicate text.
+  the error propagates: silently restarting would duplicate text. Rate limits
+  and read or gateway timeouts go straight to the pipeline for fallback.
 * Cancellation is checked per SSE line, and yields whatever was already
   produced — 停止 keeps the partial translation instead of discarding it.
 """
@@ -24,6 +25,8 @@ from ..long_text import TEXT_ONLY, output_budget
 import threading
 import time
 from typing import Any, Iterator
+
+import httpx
 
 from ..config import API_BASE
 from ..http_client import (
@@ -200,13 +203,13 @@ class IndexTranslateEngine(BaseEngine):
                 last_error = exc
                 if cancel.is_set():
                     return
-                if emitted or exc.status_code == 429 or not isinstance(exc, RetryableEngineError) or attempt == 1:
+                if emitted or exc.status_code in (429, 504) or not isinstance(exc, RetryableEngineError) or attempt == 1:
                     raise
             except Exception as exc:  # httpx transport errors and anything unexpected
                 if cancel.is_set():
                     return
                 last_error = transport_error(exc)
-                if emitted or attempt == 1:
+                if emitted or isinstance(exc, httpx.ReadTimeout) or attempt == 1:
                     raise last_error from exc
 
             if cancel.wait(RETRY_DELAY):

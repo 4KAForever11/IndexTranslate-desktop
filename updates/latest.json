@@ -1,23 +1,23 @@
 {
   "app": "IndexTranslate-desktop",
-  "version": "2.7.1",
+  "version": "2.7.2",
   "build_id": 0,
-  "tag": "v2.7.1",
-  "name": "v2.7.1",
-  "page_url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/tag/v2.7.1",
-  "notes": "## IndexTranslate desktop v2.7.1\n\n- PDF 长文实时显示译文、原文字数和上限、已接收字数与耗时，首字返回前也能看到等待状态。\n- PDF 长文每段最多 12,000 字符，普通模型每段最多 2,400 字符。达到上限会提醒并自动分段。升级后保留已完成的译文，仅拆分超长未完成段落。\n- 批量工作台可单独暂停或继续一个 PDF 分段，其余段落继续翻译。暂停状态会保留到下次启动。恢复时从该段开头重译。\n- 修复双击译文无法编辑的问题。双击译文列可在多行编辑框校对，保存后同步到预览和导出。\n\nWindows 64 位推荐下载绿色版 ZIP 并完整解压。已安装「PDF 双语对照」1.1.1 的用户无需重复安装扩展。",
+  "tag": "v2.7.2",
+  "name": "v2.7.2",
+  "page_url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/tag/v2.7.2",
+  "notes": "## IndexTranslate desktop v2.7.2\n\n- 连续翻译、切换模型和批量处理时复用默认根证书，减少每次发出请求前的等待。仍然校验证书，各请求独立管理超时和 Cookie。\n- 首字返回前遇到读取超时或 HTTP 504 时，跳过同一模型的重复等待。已开启自动降级且有可用备用模型时，直接尝试下一个模型。已有部分译文时保留原结果，不切换模型。\n- 本次实测中，免费公网 35B 有时需要数十秒才返回首字。赶时间处理短句可选 2B 或普通 9B。\n\nWindows 64 位推荐下载绿色版 ZIP 并完整解压。已有扩展无需重装。",
   "assets": [
     {
-      "name": "IndexTranslate-desktop-2.7.1-win64.zip",
-      "size": 65394430,
-      "sha256": "02af5c6b31ea51a8c59aa4d02796ff407952046930bc996e22691e4b80b353b0",
-      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.7.1/IndexTranslate-desktop-2.7.1-win64.zip"
+      "name": "IndexTranslate-desktop-2.7.2-win64.zip",
+      "size": 65394435,
+      "sha256": "4566b98bce647ededf759dcb44add8eafcaed91203b7dd66f5e46be302ee57c9",
+      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.7.2/IndexTranslate-desktop-2.7.2-win64.zip"
     },
     {
-      "name": "IndexTranslate-desktop-2.7.1-win64-onefile.exe",
-      "size": 63662161,
-      "sha256": "894aa39bf36248c0ab51bd052b55481dec70c16099a9ce01863fa019af976fe2",
-      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.7.1/IndexTranslate-desktop-2.7.1-win64-onefile.exe"
+      "name": "IndexTranslate-desktop-2.7.2-win64-onefile.exe",
+      "size": 63664295,
+      "sha256": "644bcee3ffffe7659efdb1c55f90ba91a9527728d12119991a7ac24d109b8b7a",
+      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.7.2/IndexTranslate-desktop-2.7.2-win64-onefile.exe"
     }
   ]
 }
