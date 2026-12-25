@@ -23,7 +23,7 @@ from ..config import LONG_INPUT_CHARS, LONG_MODEL
 from ..long_text import TEXT_ONLY, output_budget
 
 import threading
-import time
+from contextlib import closing
 from typing import Any, Iterator
 
 import httpx
@@ -31,6 +31,7 @@ import httpx
 from ..config import API_BASE
 from ..http_client import (
     HEADERS,
+    FirstTokenDeadline,
     ResponseHandle,
     build_chat_payload,
     error_for_status,
@@ -161,12 +162,15 @@ class IndexTranslateEngine(BaseEngine):
 
         for attempt in (0, 1):
             try:
-                with new_client(timeout) as client:
+                deadline = FirstTokenDeadline(req.extra.get("first_token_timeout", 0))
+                with new_client(timeout) as client, closing(deadline):
                     if req.stream:
-                        with client.stream("POST", url, json=payload, headers=headers) as response:
+                        extensions = {"trace": deadline.trace} if deadline.seconds else {}
+                        with client.stream("POST", url, json=payload, headers=headers, extensions=extensions) as response:
                             if handle is not None and handle.bind(response):
                                 return
                             if response.status_code >= 400:
+                                deadline.close()
                                 body = response.read().decode("utf-8", "replace")
                                 raise error_for_status(response.status_code, body)
 
@@ -174,12 +178,15 @@ class IndexTranslateEngine(BaseEngine):
                             if "application/json" in content_type and "event-stream" not in content_type:
                                 # The server ignored stream=true and answered in one body.
                                 text = strip_think(read_json_text(response))
+                                deadline.close()
                                 if not text:
                                     raise RetryableEngineError("服务没有返回译文，请稍后重试。")
                                 yield self._chunk(text, req, done=True)
                                 return
 
                             for piece in iter_sse_text(response.iter_lines(), cancel, require_end=req.model == LONG_MODEL):
+                                if not emitted:
+                                    deadline.close()
                                 emitted += piece
                                 yield self._chunk(piece, req)
 

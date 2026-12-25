@@ -27,6 +27,8 @@
   "settings.modelHint": "35B for quality, 2B for speed",
   "settings.timeout": "Request timeout",
   "settings.timeoutHint": "Increase for long texts or busy servers",
+  "settings.firstToken": "First token timeout",
+  "settings.firstTokenHint": "Wait per model after upload (35B → 9B → 2B). Set to 0 to disable the timer.",
   "settings.options": "Translation options",
   "settings.stream": "Stream output",
   "settings.streamHint": "Show translations as they arrive",

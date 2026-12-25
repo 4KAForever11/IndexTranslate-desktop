@@ -62,6 +62,21 @@ def _load_pillow(raw: bytes):
     return image
 
 
+def _compact_png(image, raw: bytes, mime: str) -> tuple[bytes, str]:
+    # Keep flat graphics lossless. Large opaque screenshots can be photos.
+    if mime != "image/png" or len(raw) < 512 * 1024:
+        return raw, mime
+    if image.mode not in ("RGB", "RGBA") or "transparency" in image.info:
+        return raw, mime
+    if image.mode == "RGBA" and image.getextrema()[3][0] < 255:
+        return raw, mime
+    out = io.BytesIO()
+    image.convert("RGB").save(out, "JPEG", quality=92, subsampling=0)
+    if out.tell() < len(raw) * 0.75:
+        return out.getvalue(), "image/jpeg"
+    return raw, mime
+
+
 def _prepare_local(source: str, max_side: int, max_bytes: int) -> ImagePayload:
     path = Path(source)
     if not path.is_file():
@@ -111,7 +126,8 @@ def _prepare_local(source: str, max_side: int, max_bytes: int) -> ImagePayload:
             mime_out,
         )
 
-    return ImagePayload(_data_url(raw, mime), path.name, width, height, len(raw), False, source, mime)
+    raw, output = _compact_png(image, raw, mime)
+    return ImagePayload(_data_url(raw, output), path.name, width, height, len(raw), output != mime, source, output)
 
 
 def prepare_image(
@@ -138,33 +154,34 @@ def prepare_image(
 
 def prepare_qimage(qimage) -> ImagePayload:
     """Encode a clipboard QImage (screenshot paste) as a normalised data URL."""
-    from PyQt6.QtCore import QBuffer, QIODevice
+    from PIL import Image
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QImage
 
-    buffer = QBuffer()
-    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-    if not qimage.save(buffer, "PNG"):
+    if qimage.isNull():
         raise ValueError("无法读取剪贴板中的图片。")
-    raw = bytes(buffer.data())
-    buffer.close()
-
-    image = _load_pillow(raw)
-    width, height = image.size
-    if max(width, height) > IMAGE_MAX_SIDE:
-        image.thumbnail((IMAGE_MAX_SIDE, IMAGE_MAX_SIDE))
-        width, height = image.size
-        out = io.BytesIO()
-        image.convert("RGBA").save(out, format="PNG", optimize=True)
-        raw = out.getvalue()
+    resized = max(qimage.width(), qimage.height()) > IMAGE_MAX_SIDE
+    if resized:
+        qimage = qimage.scaled(IMAGE_MAX_SIDE, IMAGE_MAX_SIDE, Qt.AspectRatioMode.KeepAspectRatio,
+                               Qt.TransformationMode.SmoothTransformation)
+    rgba = qimage.convertToFormat(QImage.Format.Format_RGBA8888)
+    width, height = rgba.width(), rgba.height()
+    image = Image.frombytes("RGBA", (width, height), rgba.constBits().asstring(rgba.sizeInBytes()))
+    if image.getextrema()[3][0] == 255:
+        image = image.convert("RGB")
+    out = io.BytesIO()
+    image.save(out, "PNG", compress_level=1)
+    raw, mime = _compact_png(image, out.getvalue(), "image/png")
 
     return ImagePayload(
-        _data_url(raw, "image/png"),
+        _data_url(raw, mime),
         "剪贴板图片",
         width,
         height,
         len(raw),
-        False,
+        resized or mime != "image/png",
         "",
-        "image/png",
+        mime,
     )
 
 
@@ -240,7 +257,8 @@ def fetch_remote_image(
             mime_out,
         )
 
-    return ImagePayload(_data_url(raw, mime), name, width, height, len(raw), False, url, mime)
+    raw, output = _compact_png(image, raw, mime)
+    return ImagePayload(_data_url(raw, output), name, width, height, len(raw), output != mime, url, output)
 
 
 def make_thumbnail_from_bytes(raw: bytes | str, *, max_side: int = 320) -> Optional[bytes]:

@@ -61,6 +61,7 @@ class TranslationPipeline:
         self.limiter = rate_limiter or RateLimiter()
         self.cooldowns = ModelCooldowns()
         self.fallback_chain: list[tuple[str, str]] = list(fallback_chain or [])
+        self.first_token_timeout = 5.0
         self.cache_enabled = True
         self.cache_ttl_days = 7.0
         self.cache_max_rows = 10000
@@ -75,6 +76,7 @@ class TranslationPipeline:
     def reload_settings(self) -> None:
         """Re-read the limits and the fallback list from user settings."""
         self.cache_enabled = bool(settings.get("cache_enabled", True))
+        self.first_token_timeout = max(0, float(settings.get("fallback_first_token", 5)))
         self.cache_ttl_days = float(settings.get("cache_ttl_days", 7) or 7)
         self.cache_max_rows = int(settings.get("cache_max_rows", 10000) or 0)
         self.limiter.update(
@@ -132,7 +134,7 @@ class TranslationPipeline:
 
     def _candidates(self, req: TranslateRequest) -> list[tuple[object, str]]:
         wanted: list[tuple[str, str]] = [(req.engine_id, req.model)]
-        if req.model != LONG_MODEL:
+        if req.model not in (LONG_MODEL, "Index-Translate-2B"):
             wanted.extend(pair for pair in self.fallback_chain if pair[1] != LONG_MODEL)
 
         out: list[tuple[object, str]] = []
@@ -203,7 +205,7 @@ class TranslationPipeline:
         last_error: EngineError | None = None
 
         waits = []
-        for engine, model in candidates:
+        for index, (engine, model) in enumerate(candidates):
             if cancel.is_set():
                 return
             endpoint = str(req.extra.get("api_base") or getattr(engine, "base_url", "") or engine.engine_id).rstrip("/")
@@ -211,6 +213,11 @@ class TranslationPipeline:
                 waits.append(wait)
                 continue
             attempt_req = req if model == req.model else replace(req, model=model)
+            if (index + 1 < len(candidates) and self.first_token_timeout
+                    and engine.engine_id == "index_translate"):
+                # Batch and non-streaming callers still need first-token timing.
+                attempt_req = replace(req, model=model, stream=True,
+                                      extra={**req.extra, "first_token_timeout": self.first_token_timeout})
             with self.limiter.acquire(cancel) as admitted:
                 if not admitted or cancel.is_set():
                     return
@@ -218,11 +225,15 @@ class TranslationPipeline:
                     waits.append(wait)
                     continue
                 try:
+                    if model != req.model and (notify := req.extra.get("on_model_switch")):
+                        notify(model)
                     for chunk in engine.translate_stream(attempt_req, terms, cancel):  # type: ignore[attr-defined]
                         if chunk.delta:
                             parts.append(chunk.delta)
+                        if not req.stream and attempt_req.stream and not chunk.done:
+                            continue
                         yield TranslateChunk(
-                            delta=chunk.delta,
+                            delta="".join(parts) if not req.stream and attempt_req.stream else chunk.delta,
                             done=chunk.done,
                             engine_used=engine.engine_id,  # type: ignore[attr-defined]
                             model_used=model,

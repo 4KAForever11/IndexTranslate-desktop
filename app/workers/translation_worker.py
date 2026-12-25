@@ -204,6 +204,7 @@ class TranslationWorker(QThread):
                     "timeout": float(request.timeout or 120.0),
                     "temperature": float(request.temperature or 0.0),
                     "handle": self._handle,
+                    "on_model_switch": lambda name: self._note(f"已自动降级至 {model_label(name)}"),
                     "use_glossary": use_glossary,
                 },
             )

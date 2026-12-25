@@ -1,23 +1,23 @@
 {
   "app": "IndexTranslate-desktop",
-  "version": "2.7.2",
+  "version": "2.7.3",
   "build_id": 0,
-  "tag": "v2.7.2",
-  "name": "v2.7.2",
-  "page_url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/tag/v2.7.2",
-  "notes": "## IndexTranslate desktop v2.7.2\n\n- 连续翻译、切换模型和批量处理时复用默认根证书，减少每次发出请求前的等待。仍然校验证书，各请求独立管理超时和 Cookie。\n- 首字返回前遇到读取超时或 HTTP 504 时，跳过同一模型的重复等待。已开启自动降级且有可用备用模型时，直接尝试下一个模型。已有部分译文时保留原结果，不切换模型。\n- 本次实测中，免费公网 35B 有时需要数十秒才返回首字。赶时间处理短句可选 2B 或普通 9B。\n\nWindows 64 位推荐下载绿色版 ZIP 并完整解压。已有扩展无需重装。",
+  "tag": "v2.7.3",
+  "name": "v2.7.3",
+  "page_url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/tag/v2.7.3",
+  "notes": "## IndexTranslate desktop v2.7.3\n\n- 文本、图片、划词和批量翻译支持按首字等待时间自动切换模型。上传完成后，35B 等待 5 秒未出首字就切换至 9B，9B 再等 5 秒仍未出首字就切换至 2B。主窗口会提示当前切换的模型。\n- 可在「设置 → 翻译底座 → 首字等待时间」调整为 1 至 300 秒。设为 0 关闭首字计时。须开启自动降级。收到译文后不再切换，2B 和长文模型保留原超时策略。\n- 优化剪贴板大图的缩放和编码。较大的不透明 PNG 在高质量 JPEG 能节省至少四分之一体积时压缩上传，原文件保持不变。公网排队和图片识别仍会影响总耗时。\n\nWindows 64 位推荐下载绿色版 ZIP 并完整解压。已有扩展无需重装。",
   "assets": [
     {
-      "name": "IndexTranslate-desktop-2.7.2-win64.zip",
-      "size": 65394435,
-      "sha256": "4566b98bce647ededf759dcb44add8eafcaed91203b7dd66f5e46be302ee57c9",
-      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.7.2/IndexTranslate-desktop-2.7.2-win64.zip"
+      "name": "IndexTranslate-desktop-2.7.3-win64.zip",
+      "size": 65397879,
+      "sha256": "577093e6644d88ecdb817aa65a809ee9240dd3904e852033d34952e3f687e21b",
+      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.7.3/IndexTranslate-desktop-2.7.3-win64.zip"
     },
     {
-      "name": "IndexTranslate-desktop-2.7.2-win64-onefile.exe",
-      "size": 63664295,
-      "sha256": "644bcee3ffffe7659efdb1c55f90ba91a9527728d12119991a7ac24d109b8b7a",
-      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.7.2/IndexTranslate-desktop-2.7.2-win64-onefile.exe"
+      "name": "IndexTranslate-desktop-2.7.3-win64-onefile.exe",
+      "size": 63667494,
+      "sha256": "2c20fe4d61895a0e3522bfb69d38e79c702d96dd7f96d2fc0e69d6d44532fc78",
+      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.7.3/IndexTranslate-desktop-2.7.3-win64-onefile.exe"
     }
   ]
 }

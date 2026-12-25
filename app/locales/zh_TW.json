@@ -27,6 +27,8 @@
   "settings.modelHint": "35B 品質最佳，2B 回應最快",
   "settings.timeout": "請求逾時",
   "settings.timeoutHint": "長文或服務繁忙時可調高",
+  "settings.firstToken": "首字等待時間",
+  "settings.firstTokenHint": "上傳後每個模型分別計時，逾時按 35B → 9B → 2B 切換。設為 0 關閉首字計時。",
   "settings.options": "翻譯選項",
   "settings.stream": "串流輸出",
   "settings.streamHint": "即時顯示產生的譯文",

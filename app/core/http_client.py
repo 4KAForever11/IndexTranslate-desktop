@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import ssl
 import threading
 from typing import Any, Iterator
@@ -29,6 +30,46 @@ HEADERS = {
 
 #: Statuses that mean "this model or host is unhappy — another one may work".
 RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
+
+
+class FirstTokenDeadline:
+    """Bound the wait for actual content, including headers and SSE heartbeats."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+        self._socket = None
+        self._timer = None
+        self._lock = threading.Lock()
+        self._expired = False
+
+    def trace(self, event: str, info: dict) -> None:
+        # Each attempt owns its HTTP/1.1 client. Capture its socket before
+        # response headers exist, but don't charge image upload to the model.
+        if event.endswith((".connect_tcp.complete", ".start_tls.complete")):
+            self._socket = info["return_value"].get_extra_info("socket")
+        elif event == "http11.send_request_body.complete" and self._timer is None:
+            self._timer = threading.Timer(self.seconds, self._expire)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def _expire(self) -> None:
+        with self._lock:
+            if self._timer is None:
+                return
+            self._expired = True
+            if self._socket is not None:
+                try:
+                    self._socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            if self._expired:
+                raise httpx.ReadTimeout("First translation token timed out")
 
 
 class ResponseHandle:

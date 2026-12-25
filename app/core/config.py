@@ -16,7 +16,7 @@ from typing import Any
 APP_NAME = "IndexTranslate desktop"
 APP_PROJECT = "IndexTranslate-desktop"
 APP_SLUG = "IndexTranslate"
-VERSION = "2.7.2"
+VERSION = "2.7.3"
 BUILD_ID = 0  # Increment before rebuilding the same version; reset on version bump.
 
 API_BASE = "https://index-translate.bilibili.com/v1"
@@ -129,6 +129,7 @@ DEFAULTS: dict[str, Any] = {
     "fallback_api_key": "",
     # V2 底座：统一管道的限流 / 缓存 / 模型降级（主界面、浮窗、批量共用）
     "fallback_enabled": True,
+    "fallback_first_token": 5,
     "fallback_models": ["Index-Translate-9B", "Index-Translate-2B"],
     "cache_enabled": True,
     "cache_ttl_days": 7,

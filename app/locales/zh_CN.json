@@ -27,6 +27,8 @@
   "settings.modelHint": "35B 质量最好，2B 响应最快",
   "settings.timeout": "请求超时",
   "settings.timeoutHint": "长文本或服务拥塞时可调大",
+  "settings.firstToken": "首字等待时间",
+  "settings.firstTokenHint": "上传后每个模型分别计时，超时按 35B → 9B → 2B 切换。设为 0 关闭首字计时。",
   "settings.options": "翻译选项",
   "settings.stream": "流式输出",
   "settings.streamHint": "边生成边显示，长文本体感更快",

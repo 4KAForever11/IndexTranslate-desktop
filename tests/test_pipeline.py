@@ -73,11 +73,17 @@ class _FlakyHandler(BaseHTTPRequestHandler):
             self.wfile.write(f"{len(payload):X}\r\n".encode() + payload + b"\r\n")
             self.wfile.flush()
 
+        if self.mode == "heartbeat" and "35B" in self.current_model:
+            for _ in range(10):
+                send_chunk('data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n')
+                time.sleep(0.05)
         for piece in pieces:
             frame = json.dumps(
                 {"choices": [{"delta": {"content": piece}}]}, ensure_ascii=False
             )
             send_chunk(f"data: {frame}\n\n")
+            if self.mode == "slow_tail" and piece == "Hello":
+                time.sleep(0.5)
         send_chunk("data: [DONE]\n\n")
         self.wfile.write(b"0\r\n\r\n")
         self.wfile.flush()
@@ -92,6 +98,7 @@ class _FlakyHandler(BaseHTTPRequestHandler):
             body = {}
 
         model = str(body.get("model") or "")
+        self.current_model = model
         with self._lock:
             type(self).calls.append(model)
             type(self).active += 1
@@ -102,6 +109,10 @@ class _FlakyHandler(BaseHTTPRequestHandler):
                 time.sleep(self.delay)
 
             mode = type(self).mode
+            if mode == "slow_ladder" and "2B" not in model:
+                time.sleep(0.6)
+            if mode == "slow_ladder" and "2B" in model:
+                time.sleep(0.35)
             if mode == "slow_primary" and "35B" in model:
                 time.sleep(0.6)
             if mode == "gateway_timeout" and "35B" in model:
@@ -127,6 +138,9 @@ class _FlakyHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
 
+            if not body.get("stream"):
+                self._json(200, {"choices": [{"message": {"content": "Hello world"}}]})
+                return
             self._sse(["Hello", " world"])
         finally:
             with self._lock:
@@ -278,6 +292,47 @@ class FallbackTests(_PipelineBase):
         self.assertEqual(chunks[-1].model_used, "Index-Translate-9B")
         self.assertEqual(chunks[-1].engine_used, "index_translate")
         self.assertTrue(chunks[-1].done)
+
+
+class FirstTokenTests(_PipelineBase):
+    models = ["Index-Translate-35B-A3B", "Index-Translate-9B", "Index-Translate-2B"]
+
+    def translate(self, mode, start=0, *, stream=True, image=False, limit=0.2):
+        self.handler.mode = mode
+        pipeline = self.make_pipeline(chain=[("index_translate", m) for m in self.models[1:]])
+        pipeline.first_token_timeout = limit
+        req = self.request(self.models[start])
+        self.switches = []
+        req.extra["on_model_switch"] = self.switches.append
+        req.stream = stream
+        if image:
+            req.image_b64 = "ZmFrZQ=="
+        chunks = list(pipeline.execute_stream(req))
+        self.assertEqual("".join(ch.delta for ch in chunks), "Hello world")
+        return chunks
+
+    def test_slow_image_uses_both_fallbacks_then_waits_for_2b(self):
+        chunks = self.translate("slow_ladder", image=True, stream=False)
+        self.assertEqual(self.handler.calls, self.models)
+        self.assertEqual(self.switches, self.models[1:])
+        self.assertEqual([ch.delta for ch in chunks], ["Hello world"])
+
+    def test_heartbeat_is_not_a_first_token(self):
+        self.translate("heartbeat")
+        self.assertEqual(self.handler.calls, self.models[:2])
+
+    def test_slow_tail_never_switches(self):
+        self.translate("slow_tail")
+        self.assertEqual(self.handler.calls, self.models[:1])
+        self.assertEqual(self.switches, [])
+
+    def test_9b_goes_directly_to_2b(self):
+        self.translate("slow_ladder", start=1)
+        self.assertEqual(self.handler.calls, self.models[1:])
+
+    def test_disabled_timer_allows_slow_primary(self):
+        self.translate("slow_ladder", limit=0)
+        self.assertEqual(self.handler.calls, self.models[:1])
 
 
 class MidStreamErrorTests(_PipelineBase):

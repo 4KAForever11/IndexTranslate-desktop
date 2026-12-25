@@ -230,6 +230,14 @@ class SettingsPage(PageWidget):
             self.core_fallback_switch,
         )
 
+        self.first_token_spin = SpinBox()
+        self.first_token_spin.setRange(0, 300)
+        self.first_token_spin.setSuffix(" s")
+        self.first_token_spin.setMinimumWidth(160)
+        self._row(body, tr("settings.firstToken"), tr("settings.firstTokenHint"), self.first_token_spin)
+        self.core_fallback_switch.checkedChanged.connect(self.first_token_spin.setEnabled)
+        self.first_token_spin.valueChanged.connect(lambda value: self._save("fallback_first_token", int(value)))
+
         self.core_conc_spin = SpinBox()
         self.core_conc_spin.setRange(1, 8)
         self.core_conc_spin.setSuffix(" 个")
@@ -728,6 +736,8 @@ class SettingsPage(PageWidget):
         self.core_cache_switch.setChecked(bool(settings.get("cache_enabled", True)))
         self.core_ttl_spin.setValue(int(settings.get("cache_ttl_days", 7) or 7))
         self.core_fallback_switch.setChecked(bool(settings.get("fallback_enabled", True)))
+        self.first_token_spin.setEnabled(self.core_fallback_switch.isChecked())
+        self.first_token_spin.setValue(int(settings.get("fallback_first_token", 5)))
         self.core_conc_spin.setValue(int(settings.get("rate_max_concurrency", 3) or 3))
         self.core_gap_spin.setValue(float(settings.get("rate_min_interval", 0.25) or 0.0))
         self._select_data(self.theme_combo, settings.get("theme", "auto"))
