@@ -35,6 +35,8 @@ from qfluentwidgets import (
 
 from ..core import settings
 from ..core.config import DEFAULT_MODEL, LONG_MODEL, MODELS, input_limit
+from ..core.engines.openai_compat import validate_endpoint
+from ..core.models import EngineError
 from ..core.glossary_db import GlossaryDB
 from ..core.history_db import HistoryDB
 from ..core.i18n import t as tr
@@ -101,6 +103,9 @@ def _hide_focus_layer(widget) -> None:
     for child in widget.findChildren(QWidget):
         if type(child).__name__ == "EditLayer":
             child.hide()
+
+
+MANUAL_MODEL = "openai_compat"
 
 
 class TranslatePage(PageWidget):
@@ -432,6 +437,7 @@ class TranslatePage(PageWidget):
         self.model_combo.clear()
         for model_id, label in MODELS:
             self.model_combo.addItem(label, userData=model_id)
+        self._refresh_manual_model()
 
         self._select_lang(self.src_combo, settings.get("source_lang", "auto"))
         self._select_lang(self.tgt_combo, settings.get("target_lang", "zh"))
@@ -451,9 +457,24 @@ class TranslatePage(PageWidget):
         if combo.count():
             combo.setCurrentIndex(0)
 
+    def _refresh_manual_model(self) -> None:
+        combo = self.model_combo
+        selected = combo.currentData()
+        index = combo.findData(MANUAL_MODEL)
+        if index >= 0:
+            combo.removeItem(index)
+        base = str(settings.get("fallback_api_base") or "").strip()
+        model = str(settings.get("fallback_model") or "").strip()
+        if base and model:
+            combo.addItem(tr("manual.label", model=model), userData=MANUAL_MODEL)
+        if selected == MANUAL_MODEL and base and model:
+            self._select_lang(combo, MANUAL_MODEL)
+        else:
+            self._select_lang(combo, settings.get("model", DEFAULT_MODEL), "35B")
+
     def reload_settings(self) -> None:
         self._apply_default_instruction(settings.get("instruction", "") or "")
-        self._select_lang(self.model_combo, settings.get("model", DEFAULT_MODEL), "35B")
+        self._refresh_manual_model()
         self._select_lang(self.tgt_combo, settings.get("target_lang", "zh"))
         self.sync_toggles()
 
@@ -805,13 +826,25 @@ class TranslatePage(PageWidget):
                 return
 
         # 术语注入、缓存、限流、降级都由底座管道统一处理，这里不再预拼提示词。
+        model = self.model_combo.currentData() or settings.get("model", DEFAULT_MODEL)
+        manual = model == MANUAL_MODEL
+        base = settings.get("api_base", "")
+        if manual:
+            model = str(settings.get("fallback_model") or "").strip()
+            try:
+                base = validate_endpoint(str(settings.get("fallback_api_base") or ""), model)
+            except EngineError as exc:
+                self._warn(tr("settings.endpoint"), exc.message)
+                return
         request = TranslationRequest(
             text=text,
             target_lang=self.tgt_combo.currentData() or "zh",
             source_lang=self.src_combo.currentData() or "auto",
             instruction=self.instruction_edit.text().strip(),
-            model=self.model_combo.currentData() or settings.get("model", DEFAULT_MODEL),
-            api_base=settings.get("api_base", ""),
+            model=model,
+            api_base=base,
+            engine_id="openai_compat" if manual else "index_translate",
+            api_key=str(settings.get("fallback_api_key") or "").strip() if manual else "",
             timeout=float(settings.get("timeout", 120) or 120),
             stream=bool(settings.get("stream", True)),
             temperature=float(settings.get("temperature", 0.0) or 0.0),
@@ -893,7 +926,7 @@ class TranslatePage(PageWidget):
             result_text=text,
             source_lang=self.src_combo.currentData() or "auto",
             target_lang=self.tgt_combo.currentData() or "zh",
-            model=self.model_combo.currentData() or "",
+            model=self._worker.request.model if self._worker else self.model_combo.currentData() or "",
             image_thumb=self._thumbnail,
             source_process=self._request_process if settings.get("show_source_process", False) else "",
             elapsed_ms=elapsed_ms,

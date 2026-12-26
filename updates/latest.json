@@ -1,23 +1,23 @@
 {
   "app": "IndexTranslate-desktop",
-  "version": "2.7.3",
+  "version": "2.7.4",
   "build_id": 0,
-  "tag": "v2.7.3",
-  "name": "v2.7.3",
-  "page_url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/tag/v2.7.3",
-  "notes": "## IndexTranslate desktop v2.7.3\n\n- 文本、图片、划词和批量翻译支持按首字等待时间自动切换模型。上传完成后，35B 等待 5 秒未出首字就切换至 9B，9B 再等 5 秒仍未出首字就切换至 2B。主窗口会提示当前切换的模型。\n- 可在「设置 → 翻译底座 → 首字等待时间」调整为 1 至 300 秒。设为 0 关闭首字计时。须开启自动降级。收到译文后不再切换，2B 和长文模型保留原超时策略。\n- 优化剪贴板大图的缩放和编码。较大的不透明 PNG 在高质量 JPEG 能节省至少四分之一体积时压缩上传，原文件保持不变。公网排队和图片识别仍会影响总耗时。\n\nWindows 64 位推荐下载绿色版 ZIP 并完整解压。已有扩展无需重装。",
+  "tag": "v2.7.4",
+  "name": "v2.7.4",
+  "page_url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/tag/v2.7.4",
+  "notes": "## IndexTranslate desktop v2.7.4\n\n目前 Index-Translate 免费公网 API 翻译有时较慢。可在「设置 → 代理优化」填写备用端点、模型和密钥，点「测试备用模型」，再到翻译页选择「备用 · 模型名」。\n\n- 硅基流动的文本翻译可填 `https://api.siliconflow.cn/v1` 和 `tencent/Hunyuan-MT-7B`，需自备密钥。目前输入和输出均标注免费，以[官方价格](https://www.siliconflow.cn/pricing)为准。也可使用其他 OpenAI 兼容服务或本地模型。图片翻译需要模型支持图片输入。\n- 手动指定备用模型时直接请求该服务，失败不会转发到内置公网模型。测试按钮用固定短句检查翻译并显示耗时或错误。\n- 开启自动检查时，软件启动 6 秒后直接检查更新，无需打开关于页。手动检查也刷新版本，结果显示在页内，移除左上角可能残留白块的浮层。\n- 新增[备用模型配置与本地部署示例](https://github.com/4KAForever11/IndexTranslate-desktop/blob/v2.7.4/README.md#备用模型配置)，以 32 GB 内存、RTX 3070 8 GB 为例介绍 Index-Translate 2B 和 9B。\n\nWindows 64 位推荐下载绿色版 ZIP 并完整解压。已有扩展无需重装。",
   "assets": [
     {
-      "name": "IndexTranslate-desktop-2.7.3-win64.zip",
-      "size": 65397879,
-      "sha256": "577093e6644d88ecdb817aa65a809ee9240dd3904e852033d34952e3f687e21b",
-      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.7.3/IndexTranslate-desktop-2.7.3-win64.zip"
+      "name": "IndexTranslate-desktop-2.7.4-win64.zip",
+      "size": 65402316,
+      "sha256": "4b8a4b990ddde9513bf55c878816018b6f73605c38706144d5b81aaca31ccf1b",
+      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.7.4/IndexTranslate-desktop-2.7.4-win64.zip"
     },
     {
-      "name": "IndexTranslate-desktop-2.7.3-win64-onefile.exe",
-      "size": 63667494,
-      "sha256": "2c20fe4d61895a0e3522bfb69d38e79c702d96dd7f96d2fc0e69d6d44532fc78",
-      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.7.3/IndexTranslate-desktop-2.7.3-win64-onefile.exe"
+      "name": "IndexTranslate-desktop-2.7.4-win64-onefile.exe",
+      "size": 63670940,
+      "sha256": "7a4154d515f91bb432d1573a0a9406091d87d146ba4eb3e4bb31bd1eaad4c84b",
+      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/v2.7.4/IndexTranslate-desktop-2.7.4-win64-onefile.exe"
     }
   ]
 }

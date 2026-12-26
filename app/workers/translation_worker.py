@@ -57,6 +57,8 @@ class TranslationRequest:
     glossary_group: Optional[str] = None   # None = 用设置里的开关
     use_cache: bool = True
     scene: str = "translate"
+    engine_id: str = "index_translate"
+    api_key: str = field(default="", repr=False)
 
 
 def build_request(
@@ -189,6 +191,7 @@ class TranslationWorker(QThread):
                 group = ALL_GROUPS if use_glossary else None
 
             engine_request = EngineRequest(
+                engine_id=request.engine_id,
                 text=request.text,
                 image_b64=(image_data_url or None),
                 source_lang=request.source_lang or "auto",
@@ -201,6 +204,7 @@ class TranslationWorker(QThread):
                 scene=request.scene or "translate",
                 extra={
                     "api_base": request.api_base,
+                    "api_key": request.api_key,
                     "timeout": float(request.timeout or 120.0),
                     "temperature": float(request.temperature or 0.0),
                     "handle": self._handle,
@@ -239,7 +243,7 @@ class TranslationWorker(QThread):
             if self._cancel_event.is_set():
                 self.stopped.emit("".join(self._pending))
                 return
-            self.failed.emit(exc.message, exc.detail)
+            self.failed.emit(exc.message, "" if request.api_key else exc.detail)
         except ValueError as exc:
             self.failed.emit(str(exc), "")
         except Exception as exc:  # unexpected: never let the UI hang

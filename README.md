@@ -1,5 +1,8 @@
 # IndexTranslate desktop
 
+> [!IMPORTANT]
+> 目前 Index-Translate 免费公网 API 有时响应较慢，尤其是首字等待和图片翻译。可在设置里填写备用端点，在翻译页直接选择硅基流动的免费文本模型 `tencent/Hunyuan-MT-7B`、其他适用模型或本地模型。参见[备用模型配置](#备用模型配置)和[本地部署 Index-Translate](#本地部署-index-translate)。
+
 一款 Windows 桌面翻译客户端，调用 **B 站 Index-Translate** 公网翻译服务（`https://index-translate.bilibili.com/v1`），**无需 API Key、无需登录**。
 
 支持**文本翻译**与**图片翻译**，流式输出、术语表、指令约束、历史记录、本地代理（可接入沉浸式翻译）、深浅色主题。
@@ -20,6 +23,8 @@
 
 - [核心功能](#核心功能)
 - [快速开始](#快速开始)
+- [备用模型配置](#备用模型配置)
+- [本地部署 Index-Translate](#本地部署-index-translate)
 - [下载与安装](#下载与安装)
 - [关于"Could not create temporary directory!"](#关于could-not-create-temporary-directory)
 - [系统级功能](#系统级功能)
@@ -81,6 +86,50 @@
 > 无需安装 Python，无需任何配置，服务端点默认已内置。
 
 ---
+
+## 备用模型配置
+
+在「设置 → 代理优化」填写以下三项。以硅基流动为例，先在[控制台](https://cloud.siliconflow.cn/account/ak)创建 API 密钥。
+
+| 设置项 | 硅基流动 | 本地 llama.cpp |
+|---|---|---|
+| 备用端点 | `https://api.siliconflow.cn/v1` | `http://127.0.0.1:8000/v1` |
+| 备用模型 | `tencent/Hunyuan-MT-7B` | `Index-Translate-2B` |
+| 备用密钥 | 只填密钥，不加 Bearer 前缀 | 按下方示例启动时留空 |
+
+1. 点「测试备用模型」。客户端向该端点发送固定短句，收到非空译文后显示耗时。测试也会调用模型，付费服务可能计费。401/403 请检查密钥和权限，404 请核对地址和模型名，429 请稍后再试。
+2. 回到「翻译」，在右上角模型列表选「备用 · 模型名」。手动选择独立于代理开关，失败时不会切到内置公网模型。要恢复公网服务，直接选择内置模型。
+3. 可以改填其他支持 OpenAI Chat Completions 的服务和完整模型 ID。Hunyuan-MT-7B 用于文本，图片要选支持图像输入的模型。硅基流动当前标注该型号输入和输出免费，价格、限流和可用范围以[官方价格页](https://www.siliconflow.cn/pricing)和账号实际权限为准。
+
+原文会发送到选定端点。云服务请使用 HTTPS，密钥保存在本机 `settings.json`，分享配置前请移除。浏览器接入的本地代理仍按自己的降级开关运行。
+
+## 本地部署 Index-Translate
+
+以下以 Windows 64 位、32 GB 内存、RTX 3070 8 GB 显存为例。参数是保守的起点，实际占用受显卡驱动、上下文和其他程序影响。建议先用 2B 验证文本，再按需加图片或换 9B。
+
+1. 更新 NVIDIA 驱动，在 [llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) 下载与驱动兼容的 Windows x64 CUDA 版和同版本 CUDA 运行库（`cudart`）。解压到同一目录，例如 `D:\llama`，确认 `llama-server.exe` 和 DLL 在一起。
+2. 从 [IndexTeam 2B GGUF](https://huggingface.co/IndexTeam/Index-Translate-2B-GGUF/tree/main) 下载 `Index-Translate-2B.Q4_K_M.gguf` 放到该目录。需要图片翻译时再下载同仓库的 `Index-Translate-2B.mmproj-Q8_0.gguf`。
+3. 打开 PowerShell，运行以下命令，保持窗口开启。只监听本机 8000 端口，避开桌面版代理的默认 8080 端口。
+
+```powershell
+Set-Location D:\llama
+.\llama-server.exe -m .\Index-Translate-2B.Q4_K_M.gguf --alias Index-Translate-2B --host 127.0.0.1 --port 8000 -ngl 99 -c 4096 -np 1
+```
+
+4. 看到服务就绪后，在另一个 PowerShell 窗口运行 `Invoke-RestMethod http://127.0.0.1:8000/v1/models`。按上表填写本地配置，点「测试备用模型」，再到翻译页选「备用 · Index-Translate-2B」。本地和内置模型可能同名，请看清「备用」标记。
+5. 需要图片时，先在服务窗口按 Ctrl+C 停止，再执行下面一行。仅做文本翻译可略过。
+
+```powershell
+.\llama-server.exe -m .\Index-Translate-2B.Q4_K_M.gguf --mmproj .\Index-Translate-2B.mmproj-Q8_0.gguf --alias Index-Translate-2B --host 127.0.0.1 --port 8000 -ngl 99 -c 8192 -np 1
+```
+
+**尝试 9B**。停止 2B，下载 [9B Q4_K_M](https://huggingface.co/IndexTeam/Index-Translate-9B-GGUF/tree/main)，将备用模型改为 `Index-Translate-9B`。先让部分层使用 GPU，其余使用系统内存。显存有余量时可以逐步增大 `-ngl`。
+
+```powershell
+.\llama-server.exe -m .\Index-Translate-9B.Q4_K_M.gguf --alias Index-Translate-9B --host 127.0.0.1 --port 8000 -ngl 20 -c 4096 -np 1
+```
+
+显存不足时先关闭其他占用 GPU 的程序，再降低 `-ngl` 或改用 2B。上下文要容纳提示词、原文、图片和译文，超长文本请分段。35B-A3B 对内存和显存要求更高，这套配置建议优先使用 2B 或 9B。详见[官方多模态部署指南](https://github.com/bilibili/Index-Translate/blob/main/docs/image_translate_zh.md)。
 
 ## 下载与安装
 
@@ -274,12 +323,12 @@ DLL / OpenMP 还会互相打架；更要命的是，推理库一旦段错误，�
 
    | 更新源 | 实际尝试顺序 |
    | --- | --- |
-   | 自动（默认） | 本地缓存 → GitHub 接口 → GitHub 静态清单 → Gitee 接口 → Gitee 清单 |
-   | GitHub 国内加速 | 本地缓存 → GitHub 接口 → GitHub 静态清单，安装包优先走 gh-proxy |
-   | GitHub 直连 | 本地缓存 → GitHub 接口 → GitHub 静态清单，安装包走 GitHub |
-   | 仅 Gitee 镜像 | 本地缓存 → Gitee 接口 → Gitee 清单（**完全不碰** `api.github.com`） |
+   | 自动（默认） | GitHub 接口 → GitHub 静态清单 → Gitee 接口 → Gitee 清单 |
+   | GitHub 国内加速 | GitHub 接口 → GitHub 静态清单，安装包优先走 gh-proxy |
+   | GitHub 直连 | GitHub 接口 → GitHub 静态清单，安装包走 GitHub |
+   | 仅 Gitee 镜像 | Gitee 接口 → Gitee 清单（**完全不碰** `api.github.com`） |
 
-   - **本地缓存**：15 分钟内查过就直接复用（启动时的自动检查走这条）；换了更新源就不会复用旧结果；
+   - **检查时机**：打包版启动 6 秒后自动检查一次，无需打开关于页。启动检查和手动检查都跳过本地缓存。
    - **GitHub 接口**：正常时读 Releases，能带出发布说明；
    - **静态清单** `updates/latest.json`：限流 / 断网 / 被墙时改读它（jsDelivr → raw），
      同样有版本号、包名、体积、`sha256` 和下载地址；

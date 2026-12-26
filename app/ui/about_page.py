@@ -13,7 +13,7 @@ import os
 import sys
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import Qt, QUrl, pyqtSignal
 from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -81,8 +81,6 @@ class AboutPage(PageWidget):
         self._auto_checked = False
         self._build_ui()
         self.reload()
-        # 启动 6 秒后再查（先把首屏和翻译服务热起来），只查一次。
-        QTimer.singleShot(6000, self._auto_check_once)
 
     # --------------------------------------------------------------------- UI
     def _build_ui(self) -> None:
@@ -245,7 +243,7 @@ class AboutPage(PageWidget):
         info.addWidget(self.update_page_button)
         self.update_check_button = PushButton(tr("update.check"))
         self.update_check_button.setFixedHeight(34)
-        self.update_check_button.clicked.connect(self._check_update)
+        self.update_check_button.clicked.connect(lambda: self._check_update(force=True))
         info.addWidget(self.update_check_button)
         body.addLayout(info)
 
@@ -266,6 +264,8 @@ class AboutPage(PageWidget):
         body.addLayout(auto)
 
         self.update_state = MutedLabel("", size=11)
+        self.update_state.setWordWrap(True)
+        self.update_state.setTextFormat(Qt.TextFormat.PlainText)
         body.addWidget(self.update_state)
         self.update_progress = ProgressBar()
         self.update_progress.setRange(0, 100)
@@ -308,8 +308,7 @@ class AboutPage(PageWidget):
             return
         if not getattr(sys, "frozen", False):
             return
-        # 启动时不强制刷新：15 分钟内查过就直接用缓存，免得每次都去撞 GitHub 的限流
-        self._check_update(force=False)
+        self._check_update(force=True)
 
     # ---------------------------------------------------------------- feedback
     def _toast(self, kind, title: str, content: str) -> None:
@@ -326,8 +325,10 @@ class AboutPage(PageWidget):
     def _check_update(self, force: bool = True) -> None:
         from ..ui.update_worker import UpdateCheckWorker  # 延迟导入：只有点按钮才需要
 
-        if self._update_worker is not None and self._update_worker.isRunning():
+        if self._update_worker is not None or self._download_worker is not None:
             return
+        self._auto_checked = True
+        self.update_state.setToolTip("")
         self.update_state.setText("正在检查…")
         self.update_check_button.setEnabled(False)
         worker = UpdateCheckWorker(
@@ -346,7 +347,7 @@ class AboutPage(PageWidget):
         self._update_worker = None
         if worker is not None:
             worker.deleteLater()
-        self.update_check_button.setEnabled(True)
+        self.update_check_button.setEnabled(self._download_worker is None)
 
     def _on_update_checked(self, status) -> None:
         message = status.message
@@ -356,19 +357,14 @@ class AboutPage(PageWidget):
         self.update_state.setText(message)
         self._last_status = status
         if not status.ok:
-            self._toast(InfoBar.error, tr("update.checkFailed"), message)
             return
         release = getattr(status, "release", None)
         if status.available and release is not None:
             self.update_state.setToolTip(str(getattr(release, "notes", ""))[:800])
-            self._toast(InfoBar.success, "发现新版本", message)
             self._offer_update(release)
-            return
-        self._toast(InfoBar.success, "已是最新", message)
 
     def _on_update_failed(self, message: str) -> None:
         self.update_state.setText(message + "（可点「打开发布页」手动下载）")
-        self._toast(InfoBar.error, tr("update.checkFailed"), message)
 
     def _offer_update(self, release) -> None:
         """发现新版本 → 问一次，愿意就后台下载。"""
@@ -387,7 +383,7 @@ class AboutPage(PageWidget):
                 "{0}\n\n源码运行模式不能自我替换，请到发布页下载新版。".format(
                     str(getattr(release, "notes", "") or "")[:600]
                 ),
-                self,
+                self.window(),
             )
             box.yesButton.setText("去发布页")
             box.cancelButton.setText("知道了")
@@ -409,7 +405,7 @@ class AboutPage(PageWidget):
                 asset.name,
                 size,
             ),
-            self,
+            self.window(),
         )
         box.yesButton.setText("立即下载并更新")
         box.cancelButton.setText("稍后")
@@ -464,7 +460,7 @@ class AboutPage(PageWidget):
             "更新已下载",
             "{0} 已下载并校验通过。\n\n立即重启完成安装？"
             "（会关闭当前窗口，替换文件后自动重新打开）".format(release.version),
-            self,
+            self.window(),
         )
         box.yesButton.setText("立即重启安装")
         box.cancelButton.setText("稍后")

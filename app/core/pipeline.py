@@ -134,7 +134,7 @@ class TranslationPipeline:
 
     def _candidates(self, req: TranslateRequest) -> list[tuple[object, str]]:
         wanted: list[tuple[str, str]] = [(req.engine_id, req.model)]
-        if req.model not in (LONG_MODEL, "Index-Translate-2B"):
+        if req.engine_id == "index_translate" and req.model not in (LONG_MODEL, "Index-Translate-2B"):
             wanted.extend(pair for pair in self.fallback_chain if pair[1] != LONG_MODEL)
 
         out: list[tuple[object, str]] = []
@@ -176,7 +176,8 @@ class TranslationPipeline:
                     req.text,
                     req.source_lang,
                     req.target_lang,
-                    req.model,
+                    (f"{req.engine_id}:{req.extra.get('api_base', '')}:{req.model}"
+                     if req.engine_id == "openai_compat" else req.model),
                     req.instruction,
                     terms,
                 )

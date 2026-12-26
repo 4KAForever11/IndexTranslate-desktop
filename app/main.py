@@ -11,6 +11,7 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
+from PyQt6.QtCore import QTimer, Qt
 from PyQt6.QtGui import QFontDatabase, QIcon
 from PyQt6.QtWidgets import QApplication, QMessageBox
 from qfluentwidgets import Theme, setTheme, setThemeColor
@@ -260,6 +261,7 @@ def main() -> int:
 
     if not silent:
         window.show()
+    QTimer.singleShot(6000, Qt.TimerType.PreciseTimer, window.about_page._auto_check_once)
     code = app.exec()
     guard.close()
     _final_exit(window, app, code)

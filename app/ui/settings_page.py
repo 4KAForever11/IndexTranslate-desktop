@@ -7,6 +7,9 @@ from __future__ import annotations
 
 from ..core.i18n import t as tr
 
+import threading
+import time
+
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import (
@@ -36,6 +39,8 @@ from ..core import i18n, settings
 from ..core.autostart import AutostartError, is_enabled as autostart_enabled
 from ..core.autostart import set_enabled as set_autostart
 from ..core.config import API_BASE, MODELS
+from ..core.engines import OpenAICompatEngine
+from ..core.models import EngineError, TranslateRequest
 from ..core.proxy_manager import ProxyManager
 from ..core.sync.webdav_sync import SyncService
 from .theme import Card, MutedLabel, PageWidget, TextLabel
@@ -48,6 +53,7 @@ def _title_label(text: str) -> QLabel:
 
 
 class SettingsPage(PageWidget):
+    probeFinished = pyqtSignal(str)
     themeChanged = pyqtSignal(str)
     settingsChanged = pyqtSignal()
     hotkeyChanged = pyqtSignal(str)
@@ -700,6 +706,16 @@ class SettingsPage(PageWidget):
         self.fallback_key_edit = PasswordLineEdit()
         self.fallback_key_edit.setPlaceholderText("本地 Ollama 可留空")
         self._row(body, "备用密钥", "以 Authorization: Bearer 发送，仅保存在本机 settings.json", self.fallback_key_edit)
+        actions = QHBoxLayout()
+        self.fallback_result = MutedLabel("", size=12)
+        self.fallback_result.setWordWrap(True)
+        self.fallback_result.setTextFormat(Qt.TextFormat.PlainText)
+        actions.addWidget(self.fallback_result, 1)
+        self.fallback_test_button = PushButton(tr("manual.test"))
+        actions.addWidget(self.fallback_test_button)
+        body.addLayout(actions)
+        self.fallback_test_button.clicked.connect(self._test_endpoint)
+        self.probeFinished.connect(self._probe_done)
 
         self.concurrency_spin.valueChanged.connect(
             lambda value: self._save("proxy_max_concurrency", int(value))
@@ -719,10 +735,45 @@ class SettingsPage(PageWidget):
             (self.fallback_model_edit, "fallback_model", True),
             (self.fallback_key_edit, "fallback_api_key", False),
         ):
+            edit.textChanged.connect(self.fallback_result.clear)
             edit.editingFinished.connect(
                 lambda e=edit, k=key, s=strip: self._save(k, e.text().strip() if s else e.text())
             )
         return card
+
+    def _test_endpoint(self) -> None:
+        model = self.fallback_model_edit.text().strip()
+        engine = OpenAICompatEngine(self.fallback_base_edit.text().strip(),
+                                    self.fallback_key_edit.text().strip(), timeout=20)
+        req = TranslateRequest(text="Good morning.", target_lang="zh", model=model,
+                               use_cache=False, stream=False)
+        self.fallback_test_button.setEnabled(False)
+        self.fallback_result.setText(tr("manual.testing"))
+        for edit in (self.fallback_base_edit, self.fallback_model_edit, self.fallback_key_edit):
+            edit.setReadOnly(True)
+
+        def probe():
+            start = time.monotonic()
+            try:
+                text = "".join(c.delta for c in engine.translate_stream(req, [], threading.Event()))
+                elapsed = round((time.monotonic() - start) * 1000)
+                result = tr("manual.ok", ms=elapsed) if text.strip() else tr("manual.failed")
+            except EngineError as exc:
+                result = (f"HTTP {exc.status_code} · " if exc.status_code else "") + exc.message
+            except Exception:
+                result = tr("manual.failed")
+            try:
+                self.probeFinished.emit(result)
+            except RuntimeError:
+                pass  # The window closed during the probe.
+
+        threading.Thread(target=probe, daemon=True).start()
+
+    def _probe_done(self, result: str) -> None:
+        for edit in (self.fallback_base_edit, self.fallback_model_edit, self.fallback_key_edit):
+            edit.setReadOnly(False)
+        self.fallback_test_button.setEnabled(True)
+        self.fallback_result.setText(result)
 
     # -------------------------------------------------------------------- sync
     def _sync_from_settings(self) -> None:

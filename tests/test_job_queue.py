@@ -5,12 +5,14 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
-from PyQt6.QtCore import QCoreApplication
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PyQt6.QtWidgets import QApplication
 
 from app.core.batch import BatchJobDB, BatchJobRunner
 from app.core.config import LONG_MODEL
@@ -23,7 +25,7 @@ from app.core.parsers.base import (
     TranslationUnit,
 )
 
-_APP = QCoreApplication.instance() or QCoreApplication([])
+_APP = QApplication.instance() or QApplication([])
 
 
 class FakePipeline:
