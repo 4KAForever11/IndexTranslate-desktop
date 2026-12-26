@@ -3,6 +3,10 @@ import { onMounted, ref, version } from 'vue'
 import { CircleAlert, CircleCheck, Cpu, Layers, Monitor, Moon, RefreshCw, Sun } from '@lucide/vue'
 import icon from '../../assets/icon.png'
 import { readRuntime, type RuntimeInfo } from './runtime'
+import Workspace from './Workspace.vue'
+import { Languages, BookOpen, Settings, Info } from '@lucide/vue'
+const tabs = [['翻译', Languages], ['术语表', BookOpen], ['设置', Settings], ['关于', Info]] as const
+const tab = ref('翻译')
 
 const themes = [
   { id: 'auto', label: '跟随系统', icon: Monitor },
@@ -50,6 +54,13 @@ onMounted(refresh)
         </div>
       </header>
 
+      <nav>
+        <button v-for="[name, icon] in tabs" :key="name" :aria-pressed="tab === name" @click="tab=name">
+          <component :is="icon" :size="16" />{{ name }}
+        </button>
+      </nav>
+      <Workspace v-show="tab !== '关于'" :tab="tab"/>
+      <div v-show="tab === '关于'">
       <h2>运行环境</h2>
       <section aria-label="运行环境">
         <div class="row">
@@ -78,6 +89,7 @@ onMounted(refresh)
         </dl>
       </section>
       <footer v-if="runtime">上次检查 {{ checkedAt }}</footer>
+      </div>
     </main>
   </div>
 </template>
