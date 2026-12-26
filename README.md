@@ -1,7 +1,7 @@
 # IndexTranslate desktop
 
 > [!IMPORTANT]
-> 目前 Index-Translate 免费公网 API 有时响应较慢，尤其是首字等待和图片翻译。可在设置里填写备用端点，在翻译页直接选择硅基流动的免费文本模型 `tencent/Hunyuan-MT-7B`、其他适用模型或本地模型。参见[备用模型配置](#备用模型配置)和[本地部署 Index-Translate](#本地部署-index-translate)。
+> 目前 Index-Translate 免费公网 API 响应恢复速度，如遇到免费公网 API 响应恢复速度异常缓慢，可在设置里填写备用端点，在翻译页直接选择硅基流动的免费文本模型 `tencent/Hunyuan-MT-7B`、其他适用模型或本地模型。参见[备用模型配置](#备用模型配置)和[本地部署 Index-Translate](#本地部署-index-translate)。
 
 一款 Windows 桌面翻译客户端，调用 **B 站 Index-Translate** 公网翻译服务（`https://index-translate.bilibili.com/v1`），**无需 API Key、无需登录**。
 
