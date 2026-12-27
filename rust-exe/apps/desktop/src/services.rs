@@ -143,18 +143,28 @@ impl Command {
             request.instruction.clear();
             request.timeout = 20;
         }
-        let settings = json!({"native_source":w.get_record_source(),"stream":w.get_streaming(),"use_glossary":w.get_glossary_on(),"native_startup":w.get_startup(),"native_tray":w.get_tray_hide(),"native_float":w.get_floating(),"model":if custom{"custom"}else{&request.model},"source_lang":request.source,"target_lang":request.target,
+        let settings = if matches!(op, "save" | "proxy" | "stats" | "clear") {
+            json!({"native_source":w.get_record_source(),"stream":w.get_streaming(),"use_glossary":w.get_glossary_on(),"native_startup":w.get_startup(),"native_tray":w.get_tray_hide(),"native_float":w.get_floating(),"model":if custom{"custom"}else{&request.model},"source_lang":request.source,"target_lang":request.target,
             "active_style":w.get_style_id().to_string(),"instruction":w.get_instruction().to_string(),"theme":if w.get_dark(){"dark"}else{"light"},"ui_language":if w.get_english(){"en"}else{"zh"},
             "cache_enabled":w.get_cache(),"fallback_enabled":w.get_fallback(),"fallback_first_token":w.get_delay(),
             "batch_concurrency":w.get_parallel(),"autostart_proxy":w.get_auto_start(),"proxy_port":w.get_port(),
-            "native_proxy_backup":w.get_use_backup(),"fallback_api_base":request.endpoint,"fallback_model":w.get_custom().to_string()});
-        let selected = app
-            .rows
-            .lock()
-            .unwrap()
-            .get(w.get_selected() as usize)
-            .cloned()
-            .unwrap_or_default();
+            "native_proxy_backup":w.get_use_backup(),"fallback_api_base":request.endpoint,"fallback_model":w.get_custom().to_string()})
+        } else {
+            Value::Null
+        };
+        let selected = if matches!(
+            op,
+            "delete" | "restore" | "one" | "edit" | "hold" | "resume"
+        ) {
+            app.rows
+                .lock()
+                .unwrap()
+                .get(w.get_selected() as usize)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Value::Null
+        };
         Self {
             op: op.into(),
             page: w.get_page(),
@@ -190,6 +200,51 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+fn parse_terms(text: &str, csv: bool) -> Result<Vec<(String, String)>, String> {
+    let mut pairs = vec![];
+    let mut push = |k: &str, v: &str| {
+        if !k.trim().is_empty() && !v.trim().is_empty() {
+            pairs.push((k.trim().to_owned(), v.trim().to_owned()))
+        }
+    };
+    if csv {
+        for row in csv::ReaderBuilder::new()
+            .has_headers(false)
+            .from_reader(text.as_bytes())
+            .records()
+        {
+            let row = row.map_err(err)?;
+            if row.len() < 2 {
+                return Err("CSV 需要两列".into());
+            }
+            push(&row[0], &row[1])
+        }
+    } else {
+        for line in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
+            if let Some((a, b)) = ["=>", "→", "->", "=", ":", "\t"]
+                .iter()
+                .find_map(|d| line.split_once(d))
+            {
+                push(a, b)
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return Err("未找到有效术语".into());
+    }
+    Ok(pairs)
+}
+#[test]
+fn term_formats() {
+    assert_eq!(
+        parse_terms("one→一\n#hidden=2\ntwo => 二", false)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(parse_terms("\"a,b\",甲", true).unwrap()[0].0, "a,b");
+    assert!(parse_terms("blank", false).is_err());
+}
 fn save_document(snapshot: &Value, dual: bool) -> Result<(), String> {
     let job = snapshot["jobs"]
         .as_array()
@@ -527,16 +582,59 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
     match c.page {
         1 => history::history(
             &app.engine,
-            op.into(),
+            if op == "purge" { "clear" } else { op }.into(),
             c.selected["id"].as_i64().unwrap_or(0),
             c.keyword,
             c.history_page,
         ),
         2 => {
+            if op == "save-terms" {
+                let data = app.engine.store.lock().unwrap().snapshot().map_err(err)?;
+                let text = data["terms"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|v| v[0] == c.group)
+                    .map(|v| format!("{}→{}", value(&v[1]), value(&v[2])))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if text.is_empty() {
+                    return Err("当前分组为空".into());
+                }
+                tokio::task::spawn_blocking(move || save_bytes("txt", text.as_bytes()))
+                    .await
+                    .map_err(err)??;
+                return Ok(Value::Null);
+            }
+            let imported = if op == "load-terms" {
+                let entries = tokio::task::spawn_blocking(|| -> Result<_, String> {
+                    let Some(p) = rfd::FileDialog::new()
+                        .add_filter("Glossary", &["csv", "txt"])
+                        .pick_file()
+                    else {
+                        return Ok(None);
+                    };
+                    if p.metadata().map_err(err)?.len() > 16 * 1024 * 1024 {
+                        return Err("术语文件超过 16 MiB".into());
+                    }
+                    let text = decode(&fs::read(&p).map_err(err)?)?;
+                    Ok(Some(parse_terms(
+                        &text,
+                        p.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")),
+                    )?))
+                })
+                .await
+                .map_err(err)??;
+                let Some(entries) = entries else {
+                    return Ok(Value::Null);
+                };
+                Some(entries)
+            } else {
+                None
+            };
             let mut store = app.engine.store.lock().unwrap();
-            if op == "term" {
-                if c.term.trim().is_empty()
-                    || c.meaning.trim().is_empty()
+            if op == "term" || imported.is_some() {
+                if (imported.is_none() && (c.term.trim().is_empty() || c.meaning.trim().is_empty()))
                     || c.group.trim().is_empty()
                 {
                     return Err("请填写分组、术语与译法".into());
@@ -557,7 +655,7 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                 store
                     .edit(Edit::Save {
                         name: c.group,
-                        entries: vec![(c.term, c.meaning)],
+                        entries: imported.unwrap_or_else(|| vec![(c.term, c.meaning)]),
                         plural: c.plural,
                         past: c.past,
                     })
@@ -781,6 +879,8 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
             | "json"
             | "review"
             | "pdf-import"
+            | "load-terms"
+            | "save-terms"
             | "attach"
             | "snip"
             | "selection"

@@ -243,7 +243,9 @@ pub(super) fn mock(replies: Vec<(u16, String, u64)>) -> (Engine, String) {
         }
     });
     let mut engine = Engine::new(Store::open(None).unwrap()).unwrap();
-    engine.client = reqwest::Client::builder().no_proxy().build().unwrap();
+    engine.client = tokio::sync::OnceCell::new_with(Some(
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+    ));
     (engine, base)
 }
 

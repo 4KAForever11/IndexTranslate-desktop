@@ -30,6 +30,10 @@ fn strings(items: impl IntoIterator<Item = String>) -> ModelRc<SharedString> {
 fn value(s: &Value) -> &str {
     s.as_str().unwrap_or_default()
 }
+fn catalog() -> &'static Value {
+    static CATALOG: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| serde_json::from_str(include_str!("../../../src/catalog.json")).unwrap())
+}
 fn restore(w: &Desktop, p: &Value, langs: &[Value]) {
     let lang = |key: &str, default: i32| {
         langs
@@ -37,7 +41,7 @@ fn restore(w: &Desktop, p: &Value, langs: &[Value]) {
             .position(|pair| pair[0] == p[key])
             .map_or(default, |i| i as i32)
     };
-    let catalog: Value = serde_json::from_str(include_str!("../../../src/catalog.json")).unwrap();
+    let catalog = catalog();
     let mut styles = catalog["styles"].as_array().unwrap().clone();
     styles.extend(p["styles"].as_array().into_iter().flatten().cloned());
     let column = |key: &str| strings(styles.iter().map(|v| value(&v[key]).to_string()));
@@ -90,6 +94,14 @@ fn restore(w: &Desktop, p: &Value, langs: &[Value]) {
     }
 }
 
+fn super_clipboard_external() -> bool {
+    unsafe {
+        let owner = windows_sys::Win32::System::DataExchange::GetClipboardOwner();
+        let mut pid = 0;
+        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(owner, &mut pid);
+        pid != std::process::id()
+    }
+}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::args().nth(1).as_deref() == Some("--apply-native") {
         return update::helper();
@@ -142,7 +154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let w = Desktop::new()?;
     let prefs = profile::load(&root)?;
-    let catalog: Value = serde_json::from_str(include_str!("../../../src/catalog.json"))?;
+    let catalog = catalog();
     let mut langs = vec![json!(["auto", "自动检测"])];
     langs.extend(catalog["languages"].as_array().unwrap().iter().cloned());
     let engine = Arc::new(storage.join().map_err(|_| "存储初始化失败")??);
@@ -184,6 +196,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let service = app.clone();
     w.on_action(move |op| {
         if let Some(ui) = weak.upgrade() {
+            if op == "swap" {
+                let src = ui.get_src();
+                ui.set_src(ui.get_dst());
+                ui.set_dst(src);
+                return;
+            }
+            if matches!(op.as_str(), "copy" | "copy-history" | "paste") {
+                use windows::ApplicationModel::DataTransfer::{Clipboard, DataPackage};
+                let result = if op == "paste" {
+                    Clipboard::GetContent()
+                        .and_then(|c| c.GetTextAsync()?.join())
+                        .map(|text| ui.set_original(text.to_string().into()))
+                } else {
+                    let text = if op == "copy" {
+                        ui.get_translated().to_string()
+                    } else {
+                        value(&service.rows.lock().unwrap()[ui.get_selected() as usize]["result"])
+                            .to_string()
+                    };
+                    DataPackage::new().and_then(|d| {
+                        d.SetText(&text.into())?;
+                        Clipboard::SetContent(&d)?;
+                        Clipboard::Flush()
+                    })
+                };
+                ui.set_status(
+                    result
+                        .map_or_else(|e| e.to_string(), |_| "剪贴板已更新 / Clipboard OK".into())
+                        .into(),
+                );
+                return;
+            }
+            if matches!(op.as_str(), "project" | "data-dir" | "releases") {
+                let mut cmd = std::process::Command::new("explorer.exe");
+                match op.as_str() {
+                    "project" => cmd.arg("https://github.com/4KAForever11/IndexTranslate-desktop"),
+                    "releases" => {
+                        cmd.arg("https://github.com/4KAForever11/IndexTranslate-desktop/releases")
+                    }
+                    _ => cmd.arg(&service.root),
+                };
+                if let Err(e) = cmd.spawn() {
+                    ui.set_status(e.to_string().into())
+                }
+                return;
+            }
+            if (op == "purge" || (op == "delete" && ui.get_page() == 3))
+                && rfd::MessageDialog::new()
+                    .set_title("IndexTranslate")
+                    .set_description(if op == "purge" {
+                        "清空所有历史记录？ / Clear all history?"
+                    } else {
+                        "删除当前任务及译文？ / Delete job and translations?"
+                    })
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show()
+                    != rfd::MessageDialogResult::Yes
+            {
+                return;
+            }
             if op == "detach"
                 || matches!(
                     op.as_str(),
@@ -401,6 +473,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && sequence != 0
                         && !ui.get_busy()
                         && !ui.get_attached()
+                        && super_clipboard_external()
                         && !ui.get_syncing()
                     {
                         ui.invoke_action("clipboard".into());

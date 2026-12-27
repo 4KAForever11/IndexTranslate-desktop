@@ -19,7 +19,7 @@ mod tests;
 
 pub struct Engine {
     pub store: Mutex<Store>,
-    client: reqwest::Client,
+    client: tokio::sync::OnceCell<reqwest::Client>,
     tasks: Mutex<HashMap<String, CancellationToken>>,
     slots: Semaphore,
     next: tokio::sync::Mutex<Instant>,
@@ -99,11 +99,7 @@ impl Engine {
     pub fn new(store: Store) -> Result<Self, reqwest::Error> {
         Ok(Self {
             store: Mutex::new(store),
-            client: reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .redirect(reqwest::redirect::Policy::none())
-                .user_agent("Index-Translate-Client/1.0")
-                .build()?,
+            client: Default::default(),
             tasks: Mutex::default(),
             slots: Semaphore::new(3),
             next: tokio::sync::Mutex::new(Instant::now()),
@@ -126,6 +122,15 @@ impl Engine {
         };
         let mut post = self
             .client
+            .get_or_try_init(|| async {
+                reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(10))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .user_agent("Index-Translate-Client/1.0")
+                    .build()
+                    .map_err(|_| Failure::Transient)
+            })
+            .await?
             .post(url)
             .header("Accept", "text/event-stream, application/json")
             .json(payload);
