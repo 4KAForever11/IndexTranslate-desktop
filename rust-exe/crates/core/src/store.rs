@@ -145,6 +145,7 @@ impl Store {
                 .unwrap_or(":memory:".into());
             db.execute(&format!("ATTACH ? AS {schema}"), [name])?;
         }
+        let mut upgrades = Vec::new();
         for (schema, version) in [
             ("main", 1),
             ("hist", 1),
@@ -156,6 +157,9 @@ impl Store {
                 db.query_row(&format!("PRAGMA {schema}.user_version"), [], |r| r.get(0))?;
             if old > version {
                 return Err(rusqlite::Error::InvalidQuery);
+            }
+            if old < version {
+                upgrades.push((schema, version));
             }
             if let Some(root) = dir.filter(|_| old < version) {
                 let existing: bool = db.query_row(
@@ -181,7 +185,6 @@ impl Store {
  CREATE TABLE IF NOT EXISTS glossary.groups(name TEXT PRIMARY KEY COLLATE NOCASE,enabled INTEGER NOT NULL DEFAULT 1,sort INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS glossary.terms(term TEXT NOT NULL COLLATE NOCASE,translation TEXT NOT NULL DEFAULT '',group_name TEXT NOT NULL DEFAULT '默认',created_at TEXT NOT NULL DEFAULT '',PRIMARY KEY(term,group_name));
  CREATE INDEX IF NOT EXISTS glossary.idx_terms_group ON terms(group_name);
- PRAGMA glossary.user_version=2;
  INSERT INTO groups(name) SELECT '默认' WHERE NOT EXISTS (SELECT 1 FROM groups);")?;
         if v1 {
             db.execute_batch("INSERT INTO glossary.terms(term,translation,created_at) SELECT term,translation,created_at FROM glossary.terms_legacy;DROP TABLE glossary.terms_legacy;")?;
@@ -197,7 +200,9 @@ impl Store {
                 [],
             )?;
         }
-        db.execute_batch("PRAGMA main.user_version=1; PRAGMA hist.user_version=1; PRAGMA jobs.user_version=1; PRAGMA proxy.user_version=1;")?;
+        for (schema, version) in upgrades {
+            db.execute_batch(&format!("PRAGMA {schema}.user_version={version}"))?;
+        }
         tx.commit()?;
         Ok(Self {
             db,

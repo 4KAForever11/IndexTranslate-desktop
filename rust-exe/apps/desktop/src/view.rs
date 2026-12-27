@@ -26,6 +26,35 @@ slint::slint! {
         min-width: 840px; min-height: 550px;
         preferred-width: 1080px; preferred-height: 710px;
         in-out property <bool> english;
+        in-out property <[string]> style-names;
+        in-out property <[string]> style-ids;
+        in-out property <[string]> style-prompts;
+        in-out property <int> style-index;
+        out property <string> style-id:root.style-ids[root.style-index];
+        out property <string> style-prompt:root.style-prompts[root.style-index];
+        in-out property <string> segment;
+        in-out property <bool> comparison;
+        in-out property <bool> pdf-mode;
+        in-out property <bool> monitoring;
+        in-out property <bool> record-source;
+        in-out property <bool> plural;
+        in-out property <bool> past;
+        in-out property <bool> streaming;
+        in-out property <bool> glossary-on;
+        in-out property <image> picture;
+        in-out property <bool> attached;
+        in-out property <bool> checking;
+        in-out property <bool> auto-update;
+        in-out property <bool> available;
+        in-out property <bool> syncing;
+        in-out property <int> pending;
+        in-out property <string> dav;
+        in-out property <string> user;
+        in-out property <string> password;
+        in-out property <string> report;
+        in-out property <string> update-info;
+        in-out property <string> version;
+        callback maintain(string);
         in-out property <bool> startup;
         in-out property <bool> recording;
         in-out property <bool> bilingual;
@@ -88,18 +117,45 @@ slint::slint! {
                 Image { width: 32px; height: 32px; source: root.icon; }
                 Text { text: "IndexTranslate"; font-size: 19px; font-weight: 700; vertical-alignment:center; }
                 Rectangle { horizontal-stretch:1; }
-                for label[i] in [root.tr("翻译","Translate"),root.tr("历史","History"),root.tr("术语表","Glossary"),root.tr("批量","Batch"),root.tr("设置","Settings"),root.tr("扩展","Extensions")] : Button {
-                    text: i==5 && root.recording?root.tr("字幕中","Live"):label; primary: root.page==i;
+                for label[i] in [root.tr("翻译","Translate"),root.tr("历史","History"),root.tr("术语表","Glossary"),root.tr("批量","Batch"),root.tr("设置","Settings"),root.tr("扩展","Extensions"),root.tr("同步与更新","Sync & Update"),root.tr("PDF 长文","PDF")] : Button {
+                    text: i==5 && root.recording?root.tr("字幕中","Live"):label; primary: root.page==3 ? (root.pdf-mode?i==7:i==3):root.page==i;
                     clicked => {
-                        root.page=i;
+                        root.pdf-mode=i==7;
+                        root.page=i==7?3:i;
+                        root.comparison=i==7;
+
+                        if i==3 || i==7 { root.job-id=""; }
                         root.rows=[];
-                        root.review="";
+                        root.review="";root.segment="";
                         root.selected=-1;
                         root.keyword="";
                         root.history-page=0;
                         root.action("refresh");
                     }
                 }
+            }
+            if root.page==6 : VerticalLayout {
+                spacing:12px;
+                Text { text: "WebDAV"; font-size:18px; font-weight:600; }
+                LineEdit { text <=> root.dav; placeholder-text:root.tr("已有目录地址 https://…","Existing directory https://…"); }
+                HorizontalLayout {
+                    LineEdit { text <=> root.user; placeholder-text:root.tr("用户名","Username"); }
+                    LineEdit { text <=> root.password; input-type:InputType.password; placeholder-text:root.tr("应用密码","App password"); }
+                    Button { text:root.tr("保存连接","Save"); enabled:!root.syncing;clicked=>{root.maintain("save-dav");} }
+                }
+                HorizontalLayout {
+                    Button { text:root.tr("预览同步","Preview sync");enabled:!root.syncing && root.dav!="";clicked=>{root.maintain("preview");} }
+                    Button { text:root.tr("恢复预览","Preview backup");enabled:!root.syncing;clicked=>{root.maintain("recover-preview");} }
+                    if root.pending!=0:Button { primary:true;text:root.pending==1?root.tr("确认同步","Sync now"):root.tr("确认恢复","Restore");enabled:!root.syncing&&!root.busy;clicked=>{root.maintain(root.pending==1?"sync":"recover");} }
+                }
+                TextEdit { read-only:true; wrap:word-wrap; text:root.report; }
+                Text { text: "IndexTranslate  "+root.version; font-size:18px; font-weight:600; }
+                HorizontalLayout {
+                    CheckBox { text:root.tr("启动后自动检查","Check on startup");checked <=> root.auto-update;toggled=>{root.maintain("auto");} }
+                    Button { text:root.tr("检查更新","Check updates");enabled:!root.checking;clicked=>{root.maintain("check");} }
+                    if root.available:Button { primary:true; text:root.tr("下载并重启","Install & restart");enabled:!root.checking&&!root.busy&&!root.syncing&&!root.recording;clicked=>{root.maintain("upgrade");} }
+                }
+                Text { text:root.update-info; wrap:word-wrap; }
             }
             if root.page==5 : VerticalLayout {
                 HorizontalLayout {spacing:8px;
@@ -124,15 +180,20 @@ slint::slint! {
                 Text { text: "→"; vertical-alignment:center; }
                 ComboBox { model: root.languages; current-index <=> root.dst; }
                 Rectangle { horizontal-stretch: 1; }
-                ComboBox { model: ["Index-Translate-35B-A3B","Index-Translate-9B","Index-Translate-2B","Index-Nailong-9B",root.custom==""? root.tr("备用模型","Custom"):root.custom]; current-index <=> root.model; }
+                if root.page==3 && root.pdf-mode:Text {text:"Index-Nailong-9B";vertical-alignment:center;}
+                if root.page!=3 || !root.pdf-mode:ComboBox { model: ["Index-Translate-35B-A3B","Index-Translate-9B","Index-Translate-2B","Index-Nailong-9B",root.custom==""? root.tr("备用模型","Custom"):root.custom]; current-index <=> root.model; }
             }
             if root.page==0 : VerticalLayout {
                 spacing: 8px;
-                LineEdit { text <=> root.instruction; placeholder-text:root.tr("可选翻译指令","Optional instructions"); }
+                HorizontalLayout {
+                    ComboBox { model:root.style-names;current-index <=> root.style-index; width:160px; }
+                    LineEdit { text <=> root.instruction; placeholder-text:root.tr("可选翻译指令","Optional instructions"); }
+                }
                 HorizontalLayout {
                     spacing: 12px;
                     VerticalLayout {
                         Text { text:root.tr("原文","Source"); font-weight:600; }
+                        if root.attached:Image {source:root.picture; height:130px; image-fit:contain;}
                         TextEdit { text <=> root.original; wrap: word-wrap; }
                     }
                     VerticalLayout {
@@ -142,10 +203,12 @@ slint::slint! {
                 }
                 HorizontalLayout {
                     spacing: 8px;
-                    Button { text:root.tr("翻译","Translate"); primary:true; enabled:!root.busy && root.original!=""; clicked=>{root.action("translate");} }
+                    Button { text:root.tr("翻译","Translate"); primary:true; enabled:!root.busy && (root.original!="" || root.attached) && (!root.attached || root.model!=3); clicked=>{root.action("translate");} }
                     Button { text:root.tr("停止","Stop"); enabled:root.busy-page==0; clicked=>{root.action("stop");} }
-                    Button { text:root.tr("清空","Clear"); enabled:!root.busy; clicked=>{root.original=""; root.translated="";} }
+                    Button { text:root.tr("清空","Clear"); enabled:!root.busy; clicked=>{root.original=""; root.translated="";root.action("detach");} }
                     Rectangle { horizontal-stretch:1; }
+                    CheckBox {text:root.tr("自动翻译剪贴板","Auto clipboard");checked <=> root.monitoring;}
+                    Button {text:root.attached?root.tr("移除图片","Remove"):root.tr("添加图片","Image");enabled:!root.busy && (root.attached || root.model!=3);clicked=>{root.action(root.attached?"detach":"attach");}}
                     Text { text: root.original.character-count + (root.model==3?" / 96,000":" / 12,000"); vertical-alignment:center; }
                 }
             }
@@ -162,9 +225,15 @@ slint::slint! {
                 LineEdit { text <=> root.meaning; placeholder-text:root.tr("译法","Translation"); }
                 Button { text:root.tr("保存","Save"); clicked=>{root.action("term");} }
             }
+            if root.page==2 : HorizontalLayout {
+                CheckBox { text:root.tr("复数","Plural"); checked <=> root.plural; }
+                CheckBox { text:root.tr("过去式","Past tense"); checked <=> root.past; }
+                Button { text:root.tr("启用分组","Enable group");clicked=>{root.action("enable");} }
+                Button { text:root.tr("停用分组","Disable group");clicked=>{root.action("disable");} }
+            }
             if root.page==3 : HorizontalLayout {
                 spacing: 6px;
-                Button { text:root.tr("导入","Import"); enabled:!root.busy; clicked=>{root.action("import");} }
+                Button { text:root.pdf-mode?root.tr("打开 PDF","Open PDF"):root.tr("导入","Import"); enabled:!root.busy; clicked=>{root.action(root.pdf-mode?"pdf-import":"import");} }
                 Button { text:root.tr("开始 / 继续","Resume"); primary:true; enabled:!root.busy && root.job-id!=""; clicked=>{root.action("run");} }
                 Button { text:root.tr("暂停","Pause"); enabled:root.busy-page==3; clicked=>{root.action("pause");} }
                 Button { text:root.tr("停止","Stop"); enabled:root.busy-page==3; clicked=>{root.action("stop");} }
@@ -173,7 +242,28 @@ slint::slint! {
                 CheckBox { text: root.tr("双语","Dual"); checked <=> root.dual; }
                 Button { text:root.tr("导出","Export"); enabled:root.job-id!=""; clicked=>{root.action("export");} }
             }
+            if root.page==3 && !root.pdf-mode : HorizontalLayout {
+                CheckBox { checked <=> root.comparison; text:root.tr("长文对照","Compare"); }
+                Button {text:"PDF"; enabled:!root.busy; clicked=>{root.comparison=true;root.action("pdf-import");}}
+                Button {text:root.tr("校对 JSON","Review JSON");enabled:root.job-id!=""&&!root.busy;clicked=>{root.action("json");}}
+                Button {text:root.tr("校对 CSV","Review CSV");enabled:root.job-id!=""&&!root.busy;clicked=>{root.action("csv");}}
+                Button {text:root.tr("回填","Apply file");enabled:root.job-id!=""&&!root.busy;clicked=>{root.action("review");}}
+            }
+            if root.page==3 && root.comparison:HorizontalLayout {
+                spacing:10px;
+                VerticalLayout {
+                    Text { text:root.tr("原文","Source")+"   "+root.segment.character-count+(root.pdf-mode?" / 96,000":""); }
+                    if root.selected>=0 && root.preview.width>0:Image {source:root.preview;image-fit:contain;height:120px;}
+                    TextEdit {text:root.segment;wrap:word-wrap;read-only:true;}
+                }
+                VerticalLayout {
+                    Text { text:root.tr("译文","Translation")+"   "+root.review.character-count; }
+                    TextEdit {text <=> root.review;wrap:word-wrap;read-only:root.busy;}
+                }
+            }
             if root.page>0 && root.page<4 : HorizontalLayout {
+                vertical-stretch:root.page==3 && root.comparison?0:1;
+                preferred-height:root.page==3 && root.comparison?125px:320px;
                 spacing: 10px;
                 if root.page==3 : ListView {
                     width:210px;
@@ -198,14 +288,19 @@ slint::slint! {
             }
             if root.page==3 : HorizontalLayout {
                 spacing: 6px;
-                if root.selected>=0 && root.preview.width>0: Image {source:root.preview; width:120px;height:90px;image-fit:contain;}
-                LineEdit {text <=> root.review; placeholder-text:root.tr("校对译文","Review translation");}
-                Button {text:root.tr("保存","Save"); enabled:root.selected>=0; clicked=>{root.action("edit");}}
+                if !root.comparison && root.selected>=0 && root.preview.width>0: Image {source:root.preview; width:120px;height:90px;image-fit:contain;}
+                if !root.comparison: LineEdit {text <=> root.review; placeholder-text:root.tr("校对译文","Review translation");}
+                Button {text:root.tr("保存","Save"); enabled:root.selected>=0&&!root.busy; clicked=>{root.action("edit");}}
                 Button {text:root.tr("暂停分段","Hold"); enabled:root.selected>=0; clicked=>{root.action("hold");}}
                 Button {text:root.tr("恢复","Resume"); enabled:root.selected>=0; clicked=>{root.action("resume");}}
                 Button {text:root.tr("重试此条","Retry one"); enabled:root.selected>=0&&!root.busy; clicked=>{root.action("one");}}
             }
             if root.page==4 : VerticalLayout {
+                HorizontalLayout {
+                    CheckBox { text:root.tr("流式输出","Streaming");checked <=> root.streaming; }
+                    CheckBox { text:root.tr("记录来源进程","Source process");checked <=> root.record-source; }
+                    CheckBox { text:root.tr("使用术语表","Use glossary");checked <=> root.glossary-on; }
+                }
                 spacing: 10px;
                 Text {text:root.tr("翻译与外观","Translation and appearance");font-weight:700;}
                 HorizontalLayout {
@@ -228,7 +323,7 @@ slint::slint! {
                     spacing:8px;
                     LineEdit {text <=> root.endpoint; placeholder-text:"https://…/v1";}
                     LineEdit {text <=> root.custom; placeholder-text:root.tr("模型名称","Model");}
-                    LineEdit {text <=> root.secret; input-type:password; placeholder-text:"API key";}
+                    LineEdit {text <=> root.secret; input-type:InputType.password; placeholder-text:"API key";}
                     Button {text:root.tr("测试连接","Test");enabled:!root.busy;clicked=>{root.action("probe");}}
                 }
                 Text {text:root.tr("本地代理","Local proxy");font-weight:700;}

@@ -17,14 +17,15 @@ use std::{
 };
 
 pub struct App {
-    engine: Arc<Engine>,
-    root: PathBuf,
+    pub engine: Arc<Engine>,
+    pub root: PathBuf,
     pub settings: Value,
+    pub picture: Mutex<String>,
     pub rows: Mutex<Value>,
     pub jobs: Mutex<Value>,
     queue: batch::Queue,
     server: proxy::Server,
-    save: Mutex<()>,
+    pub save: Mutex<()>,
     active_job: Mutex<String>,
     recording: Mutex<Option<tokio_util::sync::CancellationToken>>,
 }
@@ -34,6 +35,7 @@ impl App {
             engine,
             root,
             settings,
+            picture: Mutex::default(),
             rows: Mutex::default(),
             jobs: Mutex::default(),
             queue: Default::default(),
@@ -63,6 +65,9 @@ pub struct Command {
     history_page: u32,
     request: Request,
     settings: Value,
+    pdf_mode: bool,
+    plural: bool,
+    past: bool,
     job: String,
     selected: Value,
     keyword: String,
@@ -85,16 +90,37 @@ impl Command {
             MODELS[w.get_model().clamp(0, 3) as usize].to_string()
         };
         let mut request = Request {
-            text: w.get_original().to_string(),
+            text: if op == "translate" {
+                w.get_original().to_string()
+            } else {
+                String::new()
+            },
             model,
             custom,
             source: lang(w.get_src()),
             target: lang(w.get_dst()),
-            instruction: w.get_instruction().to_string(),
+            instruction: [w.get_style_prompt(), w.get_instruction()]
+                .iter()
+                .map(|s| s.as_str().trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
             endpoint: w.get_endpoint().trim().to_owned(),
             key: w.get_secret().to_string(),
-            stream: s["stream"] != false,
-            group: if s["use_glossary"] == false {
+            source_process: if w.get_record_source()
+                && matches!(op, "clipboard" | "selection" | "replace")
+            {
+                super::platform::foreground_name()
+            } else {
+                String::new()
+            },
+            stream: w.get_streaming(),
+            image: if op == "translate" && w.get_attached() {
+                app.picture.lock().unwrap().clone()
+            } else {
+                String::new()
+            },
+            group: if !w.get_glossary_on() {
                 String::new()
             } else {
                 "*".into()
@@ -117,8 +143,8 @@ impl Command {
             request.instruction.clear();
             request.timeout = 20;
         }
-        let settings = json!({"native_startup":w.get_startup(),"native_tray":w.get_tray_hide(),"native_float":w.get_floating(),"model":if custom{"custom"}else{&request.model},"source_lang":request.source,"target_lang":request.target,
-            "instruction":request.instruction,"theme":if w.get_dark(){"dark"}else{"light"},"ui_language":if w.get_english(){"en"}else{"zh"},
+        let settings = json!({"native_source":w.get_record_source(),"stream":w.get_streaming(),"use_glossary":w.get_glossary_on(),"native_startup":w.get_startup(),"native_tray":w.get_tray_hide(),"native_float":w.get_floating(),"model":if custom{"custom"}else{&request.model},"source_lang":request.source,"target_lang":request.target,
+            "active_style":w.get_style_id().to_string(),"instruction":w.get_instruction().to_string(),"theme":if w.get_dark(){"dark"}else{"light"},"ui_language":if w.get_english(){"en"}else{"zh"},
             "cache_enabled":w.get_cache(),"fallback_enabled":w.get_fallback(),"fallback_first_token":w.get_delay(),
             "batch_concurrency":w.get_parallel(),"autostart_proxy":w.get_auto_start(),"proxy_port":w.get_port(),
             "native_proxy_backup":w.get_use_backup(),"fallback_api_base":request.endpoint,"fallback_model":w.get_custom().to_string()});
@@ -132,13 +158,20 @@ impl Command {
         Self {
             op: op.into(),
             page: w.get_page(),
+            pdf_mode: w.get_pdf_mode(),
+            plural: w.get_plural(),
+            past: w.get_past(),
             history_page: w.get_history_page().max(0) as u32,
             request,
             settings,
             job: w.get_job_id().to_string(),
             selected,
             keyword: w.get_keyword().to_string(),
-            review: w.get_review().to_string(),
+            review: if op == "edit" {
+                w.get_review().to_string()
+            } else {
+                String::new()
+            },
             term: w.get_term().to_string(),
             meaning: w.get_meaning().to_string(),
             group: w.get_group_name().to_string(),
@@ -203,7 +236,7 @@ fn save_document(snapshot: &Value, dual: bool) -> Result<(), String> {
     };
     save_bytes(kind, output.as_bytes())
 }
-fn save_bytes(kind: &str, bytes: &[u8]) -> Result<(), String> {
+pub fn save_bytes(kind: &str, bytes: &[u8]) -> Result<(), String> {
     let Some(path) = rfd::FileDialog::new()
         .set_file_name(format!("translated.{kind}"))
         .save_file()
@@ -216,8 +249,13 @@ fn save_bytes(kind: &str, bytes: &[u8]) -> Result<(), String> {
     tmp.persist(path).map_err(err)?;
     Ok(())
 }
-async fn import_files(app: &App, r: &Request) -> Result<String, String> {
-    let paths = tokio::task::spawn_blocking(|| {
+async fn import_files(app: &App, r: &Request, pdf: bool) -> Result<String, String> {
+    let paths = tokio::task::spawn_blocking(move || {
+        if pdf {
+            return rfd::FileDialog::new()
+                .add_filter("PDF", &["pdf"])
+                .pick_files();
+        }
         rfd::FileDialog::new()
             .add_filter(
                 "Documents + Images",
@@ -292,6 +330,28 @@ async fn import_files(app: &App, r: &Request) -> Result<String, String> {
 async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, String> {
     let op = c.op.as_str();
     match op {
+        "attach" => {
+            let item = tokio::task::spawn_blocking(|| -> Result<_, String> {
+                let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Image", &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
+                    .pick_file()
+                else {
+                    return Ok(None);
+                };
+                Ok(super::pictures::read(vec![path])?.pop())
+            })
+            .await
+            .map_err(err)??;
+            if let Some(item) = item {
+                *app.picture.lock().unwrap() = value(&item["image"]).into();
+                let thumb = value(&item["meta"]["thumb"]).to_owned();
+                let _ = ui.upgrade_in_event_loop(move |w| {
+                    w.set_picture(super::pictures::preview(&thumb));
+                    w.set_attached(true);
+                });
+            }
+            return Ok(Value::Null);
+        }
         "install" => {
             let root = app.root.clone();
             if !root.join("extensions/whisper-1.7.6").exists() {
@@ -486,7 +546,7 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|g| g["name"] == c.group)
+                    .any(|g| g[0] == c.group)
                 {
                     store
                         .edit(Edit::Create {
@@ -498,8 +558,15 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                     .edit(Edit::Save {
                         name: c.group,
                         entries: vec![(c.term, c.meaning)],
-                        plural: false,
-                        past: false,
+                        plural: c.plural,
+                        past: c.past,
+                    })
+                    .map_err(err)?;
+            } else if op == "enable" || op == "disable" {
+                store
+                    .edit(Edit::Enable {
+                        name: c.group,
+                        enabled: op == "enable",
                     })
                     .map_err(err)?;
             } else if op == "delete" {
@@ -520,7 +587,36 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
         }
         3 => {
             match op {
-                "import" => c.job = import_files(app, &c.request).await?,
+                "import" | "pdf-import" => {
+                    if op == "pdf-import" {
+                        c.request.model = LONG.into();
+                        c.request.custom = false;
+                    }
+                    let id = import_files(app, &c.request, op == "pdf-import").await?;
+                    if !id.is_empty() {
+                        c.job = id
+                    }
+                }
+                "review" | "csv" | "json" => {
+                    let data =
+                        batch::jobs(&app.engine, &app.queue, json!({"op":"list","id":c.job}))
+                            .await?;
+                    let mode = op.to_string();
+                    let rows = tokio::task::spawn_blocking(move || {
+                        super::review::process(data, &mode).map_err(err)
+                    })
+                    .await
+                    .map_err(err)??;
+                    if rows.is_empty() {
+                        return Ok(Value::Null);
+                    }
+                    return batch::jobs(
+                        &app.engine,
+                        &app.queue,
+                        json!({"op":"review","id":c.job,"rows":rows}),
+                    )
+                    .await;
+                }
                 "run" | "failed" | "warn" | "one" => {
                     let mode = if op == "one" {
                         format!("one:{}", c.selected["index"])
@@ -537,9 +633,27 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                         |e| {
                             let index = e["index"].as_u64().unwrap_or(0) + 1;
                             let progress = format!("#{}  {}", index, value(&e["delta"]));
+                            let start = e["start"] == true;
+                            let delta = value(&e["delta"]).to_owned();
                             let end = e["end"] == true;
                             ui.upgrade_in_event_loop(move |w| {
                                 w.set_status(progress.into());
+                                if w.get_page() == 3 && w.get_comparison() {
+                                    if start && (w.get_selected() < 0 || w.get_parallel() == 1) {
+                                        w.set_selected(index as i32 - 1);
+                                        w.invoke_choose(index as i32 - 1);
+                                    }
+                                    if w.get_selected() == index as i32 - 1 {
+                                        if start {
+                                            w.set_review("".into())
+                                        }
+                                        if !delta.is_empty() {
+                                            let mut text = w.get_review();
+                                            text.push_str(&delta);
+                                            w.set_review(text)
+                                        }
+                                    }
+                                }
                                 if end && w.get_page() == 3 {
                                     w.invoke_action("refresh".into())
                                 }
@@ -563,13 +677,21 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                 _ => {}
             }
             let mut data=batch::jobs(&app.engine,&app.queue,json!({"op":op,"id":c.job,"index":c.selected["index"],"label":c.selected["label"],"result":c.review})).await?;
+            if c.pdf_mode {
+                data["jobs"]
+                    .as_array_mut()
+                    .ok_or("任务列表无效")?
+                    .retain(|v| v["kind"] == "pdf" && v["model"] == LONG);
+            }
             if c.job.is_empty() && data["jobs"][0]["id"].is_string() {
+                let jobs = data["jobs"].take();
                 data = batch::jobs(
                     &app.engine,
                     &app.queue,
-                    json!({"op":"list","id":data["jobs"][0]["id"]}),
+                    json!({"op":"list","id":jobs[0]["id"]}),
                 )
                 .await?;
+                data["jobs"] = jobs;
             }
             Ok(data)
         }
@@ -655,6 +777,11 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
     let busy = matches!(
         op.as_str(),
         "install"
+            | "csv"
+            | "json"
+            | "review"
+            | "pdf-import"
+            | "attach"
             | "snip"
             | "selection"
             | "replace"
@@ -675,7 +802,7 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
             return;
         }
         ui.set_busy(true);
-        if op != "import" {
+        if !matches!(op.as_str(), "import" | "pdf-import") {
             ui.set_busy_page(page);
         }
         ui.set_status("处理中 / Working…".into());
@@ -713,7 +840,7 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
                 ui.set_busy_page(-1);
                 ui.set_busy(false)
             }
-            let data = match result {
+            let mut data = match result {
                 Ok(v) => v,
                 Err(e) => {
                     if matches!(op.as_str(), "selection" | "snip" | "clipboard" | "replace") {
@@ -803,32 +930,74 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
                     return;
                 }
             }
+            let disabled = data["groups"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|g| g[1] == false)
+                .map(|g| value(&g[0]))
+                .collect::<std::collections::HashSet<_>>();
+            let mut counts = std::collections::HashMap::new();
+            if page == 2 {
+                for row in rows.iter().filter(|r| !disabled.contains(value(&r[0]))) {
+                    *counts
+                        .entry(value(&row[1]).to_lowercase())
+                        .or_insert(0usize) += 1;
+                }
+            }
+            let excerpt = |v: &Value| value(v).chars().take(160).collect::<String>();
             ui.set_rows(strings(rows.iter().map(|row| match page {
                 1 => format!(
-                    "{}   {}\n{}   →   {}",
+                    "{}   {}   {}\n{}   →   {}",
+                    value(&row["process"]),
                     value(&row["ts"]),
                     value(&row["model"]),
-                    value(&row["text"]),
-                    value(&row["result"])
+                    excerpt(&row["text"]),
+                    excerpt(&row["result"])
                 ),
                 2 => format!(
-                    "{}    {}   →   {}",
-                    value(&row[0]),
-                    value(&row[1]),
-                    value(&row[2])
-                ),
+                        "{}{}    {}   →   {}",
+                        if disabled.contains(value(&row[0])) {
+                            "[Off] "
+                        } else if counts
+                            .get(&value(&row[1]).to_lowercase())
+                            .is_some_and(|n| *n > 1)
+                        {
+                            if ui.get_english() {
+                                "[Conflict] "
+                            } else {
+                                "[跨组冲突] "
+                            }
+                        } else {
+                            ""
+                        },
+                        value(&row[0]),
+                        value(&row[1]),
+                        value(&row[2])
+                    ),
                 _ => format!(
                     "{}   {}   {}{}\n{}   →   {}",
                     value(&row["label"]),
                     value(&row["status"]),
                     value(&row["error"]),
                     value(&row["warn"]),
-                    value(&row["text"]),
-                    value(&row["result"])
+                    excerpt(&row["text"]),
+                    excerpt(&row["result"])
                 ),
             })));
             let preserve_selection = page == 3
-                && op == "refresh"
+                && matches!(
+                    op.as_str(),
+                    "refresh"
+                        | "run"
+                        | "warn"
+                        | "one"
+                        | "failed"
+                        | "edit"
+                        | "hold"
+                        | "resume"
+                        | "pause"
+                )
                 && value(&data["id"]) == ui.get_job_id().as_str()
                 && rows.get(ui.get_selected() as usize).is_some();
             if page == 3 {
@@ -837,13 +1006,20 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
                     ui.set_jobs(strings(jobs.iter().map(|j| {
                         format!("{}/{}  {}", j["done"], j["total"], value(&j["title"]))
                     })));
-                    *app.jobs.lock().unwrap() = data["jobs"].clone();
+                    *app.jobs.lock().unwrap() = data["jobs"].take();
                 }
             }
-            *app.rows.lock().unwrap() = data[key].clone();
+            *app.rows.lock().unwrap() = data[key].take();
             if !preserve_selection {
                 ui.set_selected(-1);
                 ui.set_review("".into());
+                ui.set_segment("".into());
+                if page == 3 && ui.get_comparison() && app.rows.lock().unwrap().get(0).is_some() {
+                    ui.set_selected(0);
+                    ui.invoke_choose(0);
+                }
+            } else if ui.get_comparison() && (!ui.get_busy() || op != "refresh") {
+                ui.invoke_choose(ui.get_selected())
             }
         });
     });

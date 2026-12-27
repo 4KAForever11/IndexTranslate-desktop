@@ -1,0 +1,19 @@
+name: Native Windows preview
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rust-exe
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --workspace --locked
+      - run: ./preview.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-preview
+          path: rust-exe/build/IndexTranslate-native-*.zip*
+          if-no-files-found: error

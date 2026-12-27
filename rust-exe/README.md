@@ -1,11 +1,17 @@
 # IndexTranslate Desktop 开发预览版
 
-`rust-rewrite` 分支已推进到总方案阶段 4～5 的开发验证。两个 Windows 桌面入口共用 Rust 翻译引擎、SQLite 数据层、批量任务队列和 Axum 代理，默认各用独立数据目录。仓库根目录仍保留 Python 2.x。
+`rust-rewrite` 分支已推进到总方案阶段 6～7 的开发验证。两个 Windows 桌面入口共用 Rust 翻译引擎、SQLite 数据层、批量任务队列和 Axum 代理，默认各用独立数据目录。仓库根目录仍保留 Python 2.x。
 
 | 入口 | 适合验证 | 可执行文件 |
 | --- | --- | --- |
 | Slint 原生版 | 翻译、历史、基础术语管理、设置、批量文档和图片、本地代理、托盘和热键、OCR、PDF、系统字幕 | `target/debug/index-native.exe` |
 | Tauri 2 + Vue 3 兼容版 | 扩展术语操作、图片校对回填、PDF 文本提取和双语导出、代理配置 | `src-tauri/target/release/index-translate-desktop.exe` |
+
+## 本地体验包
+
+运行 `pwsh -File preview.ps1` 构建原生 Windows x64 单文件、绿色 ZIP 和 SHA-256 校验文件。脚本解压 ZIP 后在临时配置中验证八页截图。详见 [体验说明](PREVIEW.md)。手动 Windows CI 只生成构建附件。
+
+原生更新复用 2.x 的 latest.json 和 latest-gitee.json 格式。发布时需要为 3.x 版本提供 `IndexTranslate-native-{version}-win64.exe`、真实大小及 SHA-256，tag 使用 v 加完整版本。相同版本重发需同步更新 update.rs 中的 BUILD 和清单 build_id。新进程启动失败时辅助进程尝试恢复旧文件。正式发布前还需核对代码签名、干净 Windows 环境、安装卸载、真实 WebDAV 厂商及多设备测试。暂未生成安装器。
 
 ## 启动原生版
 
@@ -80,7 +86,7 @@ cargo test --workspace --locked
 cargo run --locked -p index-native -- --smoke-test
 ```
 
-原生冒烟测试使用 EXE 旁的临时目录，轮流打开六个页面后退出。执行前关闭已有原生实例。将参数改成 `--smoke-test-live` 会向公网 2B 发送固定短句 `Good morning.`，再验证第二次翻译命中缓存。可将 `INDEX_TRANSLATE_SMOKE_IMAGES` 指向已有目录保存截图。
+原生冒烟测试使用 EXE 旁的临时目录，轮流打开八个页面后退出。执行前关闭已有原生实例。将参数改成 `--smoke-test-live` 会向公网 2B 发送固定短句 `Good morning.`，再验证第二次翻译命中缓存。可将 `INDEX_TRANSLATE_SMOKE_IMAGES` 指向已有目录保存截图。
 
 安装前端依赖后，`npm test` 可依次运行文档测试、Rust 工作区测试和 Tauri 测试。`npm run desktop:build` 会检查 TypeScript、构建 Vue 静态资源并嵌入兼容版 EXE，不生成安装包或发布更新。
 

@@ -315,3 +315,37 @@ fn show_signal_and_child_cleanup() -> io::Result<()> {
 fn wait_for_parent() {
     std::thread::sleep(std::time::Duration::from_secs(3))
 }
+pub fn clipboard_sequence() -> u32 {
+    unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+pub fn foreground_name() -> String {
+    use windows_sys::Win32::{
+        System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        },
+        UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+    };
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        if pid == 0 {
+            return String::new();
+        }
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
+        CloseHandle(handle);
+        if ok == 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..size as usize])
+            .rsplit('\\')
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+}
