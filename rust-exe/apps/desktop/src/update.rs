@@ -84,9 +84,17 @@ fn copy_verified(mut r: impl Read, mut out: impl Write, size: u64, hash: &str) -
     }
     Ok(())
 }
+fn valid_name(name: &str) -> bool {
+    name == "index-native.exe"
+        || name
+            .strip_prefix("IndexTranslate-native-")
+            .and_then(|n| n.strip_suffix("-win64.exe"))
+            .is_some_and(|v| Version::parse(v).is_ok())
+}
 pub fn install(release: &Release) -> Result<()> {
     let exe = env::current_exe()?;
-    if exe.file_name().unwrap() != "index-native.exe" {
+    let name = exe.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+    if !valid_name(name) {
         return Err("请将程序名恢复为 index-native.exe".into());
     }
     let dir = tempfile::Builder::new()
@@ -127,12 +135,22 @@ pub fn install(release: &Release) -> Result<()> {
         .arg("--apply-native")
         .arg(&release.hash)
         .arg(release.size.to_string())
+        .arg(name)
         .spawn()?;
     let _ = dir.keep();
     Ok(())
 }
-fn swap(dir: &Path, hash: &str, size: u64, start: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    let dest = dir.parent().unwrap().join("index-native.exe");
+fn swap(
+    dir: &Path,
+    name: &str,
+    hash: &str,
+    size: u64,
+    start: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    if !valid_name(name) {
+        return Err("更新目标无效".into());
+    }
+    let dest = dir.parent().unwrap().join(name);
     let backup = dir.join("previous.exe");
     let mut next = tempfile::NamedTempFile::new_in(dir)?;
     copy_verified(fs::File::open(dir.join("payload"))?, &mut next, size, hash)?;
@@ -170,7 +188,13 @@ pub fn helper() -> Result<()> {
     let hash = env::args().nth(2).ok_or("missing hash")?;
     let size = env::args().nth(3).ok_or("missing size")?.parse()?;
     let ready = dir.join("ready");
-    let result = swap(dir, &hash, size, |dest| {
+    let name = env::args()
+        .nth(4)
+        .unwrap_or_else(|| "index-native.exe".into());
+    if !valid_name(&name) {
+        return Err("更新目标无效".into());
+    }
+    let result = swap(dir, &name, &hash, size, |dest| {
         let mut child = Command::new(dest)
             .env("INDEX_NATIVE_READY", &ready)
             .spawn()?;
@@ -189,7 +213,7 @@ pub fn helper() -> Result<()> {
     });
     if let Err(e) = result {
         let _ = fs::write(dir.join("error.txt"), e.to_string());
-        Command::new(dir.parent().unwrap().join("index-native.exe"))
+        Command::new(dir.parent().unwrap().join(name))
             .arg("--update-failed")
             .spawn()?;
     }
@@ -200,6 +224,9 @@ mod tests {
     use super::*;
     #[test]
     fn manifest_policy() {
+        assert!(valid_name("IndexTranslate-native-1.0.0-win64.exe"));
+        assert!(!valid_name("../index-native.exe"));
+        assert!(!valid_name("IndexTranslate-native-../test-win64.exe"));
         let mut v = serde_json::json!({"app":"IndexTranslate-native","version":"0.9.0","assets":[{"size":123,"sha256":"a".repeat(64)}]});
         assert!(parse(&v, GH).unwrap().is_none());
         v["version"] = VERSION.into();
@@ -224,10 +251,15 @@ mod tests {
         fs::write(&dest, "old")?;
         fs::write(dir.path().join("payload"), "new")?;
         let hash = format!("{:x}", Sha256::digest(b"new"));
-        assert!(swap(dir.path(), "bad", 3, |_| panic!()).is_err());
-        assert!(swap(dir.path(), &hash, 3, |_| Err("failure".into())).is_err());
+        assert!(swap(dir.path(), "index-native.exe", "bad", 3, |_| panic!()).is_err());
+        assert!(
+            swap(dir.path(), "index-native.exe", &hash, 3, |_| Err(
+                "failure".into()
+            ))
+            .is_err()
+        );
         assert_eq!(fs::read(&dest)?, b"old");
-        swap(dir.path(), &hash, 3, |_| Ok(()))?;
+        swap(dir.path(), "index-native.exe", &hash, 3, |_| Ok(()))?;
         assert_eq!(fs::read(&dest)?, b"new");
         Ok(())
     }

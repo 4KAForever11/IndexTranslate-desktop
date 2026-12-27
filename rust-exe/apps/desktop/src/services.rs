@@ -124,7 +124,7 @@ impl Command {
             } else {
                 String::new()
             },
-            stream: w.get_streaming(),
+            stream: w.get_pdf_mode() || w.get_streaming(),
             image: if op == "translate" && w.get_attached() {
                 app.picture.lock().unwrap().clone()
             } else {
@@ -142,7 +142,7 @@ impl Command {
             history_limit: Some(w.get_keep_history().clamp(0, 5000) as u32),
             fallback: w.get_fallback(),
             first_seconds: w.get_delay() as u64,
-            batch_concurrency: Some(w.get_parallel() as usize),
+            batch_concurrency: Some(if w.get_pdf_mode() { 1 } else { w.get_parallel() as usize }),
             temperature: w
                 .get_temperature()
                 .trim()
@@ -1214,6 +1214,8 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                         op.into()
                     };
                     *app.active_job.lock().unwrap() = c.job.clone();
+                    let last_refresh = std::sync::Mutex::new(std::time::Instant::now());
+                    let job = c.job.clone();
                     let result = batch::run_job(
                         &app.engine,
                         &app.queue,
@@ -1222,18 +1224,26 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                         c.request,
                         |e| {
                             let index = e["index"].as_u64().unwrap_or(0) + 1;
-                            let progress = format!("#{}  {}", index, value(&e["delta"]));
+                            let job = job.clone();
                             let start = e["start"] == true;
                             let delta = value(&e["delta"]).to_owned();
-                            let end = e["end"] == true;
+                            let end = e["end"] == true && {
+                                let mut last = last_refresh.lock().unwrap();
+                                let due = last.elapsed().as_millis() >= 400;
+                                if due { *last = std::time::Instant::now(); }
+                                due
+                            };
                             ui.upgrade_in_event_loop(move |w| {
-                                w.set_status(progress.into());
-                                if w.get_page() == 3 && w.get_comparison() {
-                                    if start && (w.get_selected() < 0 || w.get_parallel() == 1) {
-                                        w.set_selected(index as i32 - 1);
-                                        w.invoke_choose(index as i32 - 1);
+                                if w.get_page() != 3 || w.get_job_id().as_str() != job { return; }
+                                if start { w.set_status(format!("#{} · 翻译中 / Translating",index).into()); }
+                                if w.get_comparison() {
+                                    let row = w.invoke_find_unit(index as i32 - 1);
+                                    if row < 0 { return; }
+                                    if start && (w.get_selected() < 0 || w.get_pdf_mode() || w.get_parallel() == 1) {
+                                        w.set_selected(row);
+                                        w.invoke_choose(row);
                                     }
-                                    if w.get_selected() == index as i32 - 1 {
+                                    if w.get_selected() == row {
                                         if start {
                                             w.set_review("".into())
                                         }
@@ -1631,7 +1641,14 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
                         | "pause"
                 )
                 && value(&data["id"]) == ui.get_job_id().as_str()
-                && rows.get(ui.get_selected() as usize).is_some();
+                && {
+                    let previous = app.rows.lock().unwrap();
+                    let unit = previous.get(ui.get_selected() as usize).and_then(|r| r["index"].as_i64());
+                    if let Some(index) = unit.and_then(|id| rows.iter().position(|r| r["index"] == id)) {
+                        ui.set_selected(index as i32);
+                        true
+                    } else { false }
+                };
             if page == 3 {
                 ui.set_job_id(value(&data["id"]).into());
                 if let Some(jobs) = data["jobs"].as_array() {

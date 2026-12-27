@@ -4,7 +4,7 @@ members = ["apps/desktop", "crates/core", "crates/parsers"]
 exclude = ["src-tauri"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 
 [profile.dev]

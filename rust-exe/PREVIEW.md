@@ -1,4 +1,4 @@
-# IndexTranslate Rust 1.0.0 · Windows x64
+# IndexTranslate Rust 1.0.1 · Windows x64
 
 Windows x64。解压后运行 `index-native.exe`。程序使用单独的 `%LOCALAPPDATA%\IndexTranslateRustPreview` 目录，默认不读取旧版账号和数据库（可通过 `--legacy-profile` 或 `INDEX_TRANSLATE_HOME` 指定）。请保留 EXE 文件名，自动更新依赖它。退出时如已开启关闭到托盘，从托盘菜单退出。移除程序前请关闭开机自启，退出后删除解压目录即可，个人数据会保留。
 

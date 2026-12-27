@@ -258,27 +258,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let dir = root.clone();
     let storage = std::thread::spawn(move || {
+        let prefs = profile::load(&dir).map_err(|e| e.to_string())?;
         Store::open(Some(&dir))
             .map_err(|e| e.to_string())
             .and_then(|s| Engine::new(s).map_err(|e| e.to_string()))
+            .map(|engine| (engine, prefs))
     });
     let w = Desktop::new()?;
-    let prefs = profile::load(&root)?;
     let catalog = catalog();
     let mut langs = vec![json!(["auto", "自动检测"])];
     langs.extend(catalog["languages"].as_array().unwrap().iter().cloned());
-    let engine = Arc::new(storage.join().map_err(|_| "存储初始化失败")??);
+    let (engine, prefs) = storage.join().map_err(|_| "存储初始化失败")??;
+    let engine = Arc::new(engine);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
     let _runtime = runtime.enter();
-    let app = Arc::new(App::new(engine, root, prefs));
+    let mut state = App::new(engine, root, prefs);
+    w.set_languages(strings(langs.iter().map(|v| value(&v[1]).to_owned())));
+    restore(&w, &state.settings, &langs);
+    if let Some(settings) = state.settings.as_object_mut() {
+        settings.remove("draft_text");
+        settings.remove("draft_instruction");
+    }
+    let app = Arc::new(state);
     let langs = Arc::new(langs);
     maintenance::bind(&w, app.clone(), langs.clone());
-    w.set_languages(strings(langs.iter().map(|v| value(&v[1]).to_owned())));
     w.set_data_dir(app.root.display().to_string().into());
-    restore(&w, &app.settings, &langs);
 
     // Debounced draft auto-save (500ms)
     let draft_timer = std::rc::Rc::new(slint::Timer::default());
@@ -372,6 +379,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     w.window().on_close_requested(move || {
         if let Some(w) = weak.upgrade() {
             save_draft(&w, &close_app);
+            w.set_hotkey_slot(0);
             if w.get_tray_hide() {
                 if w.get_recording() {
                     w.invoke_action("captions".into());
@@ -600,6 +608,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let weak = w.as_weak();
     let service = app.clone();
+    let units = service.clone();
+    w.on_find_unit(move |index| {
+        units
+            .rows
+            .lock()
+            .unwrap()
+            .as_array()
+            .and_then(|rows| {
+                rows.binary_search_by_key(&(index as i64), |r| r["index"].as_i64().unwrap_or(-1))
+                    .ok()
+            })
+            .map_or(-1, |i| i as i32)
+    });
     w.on_choose(move |i| {
         if let Some(ui) = weak.upgrade() {
             let rows = service.rows.lock().unwrap();
@@ -652,7 +673,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let report = current.register(&mut keys).unwrap_or_else(|e| e);
             let _ = weak.upgrade_in_event_loop(move |w| w.set_hotkey_status(report.into()));
             while !token.is_cancelled() {
-                while let Ok((cfg, reply)) = hk_rx.try_recv() {
+                if let Ok((cfg, reply)) = hk_rx.recv_timeout(Duration::from_millis(30)) {
                     let result = cfg.apply(&current, &mut keys, &service);
                     if result.is_ok() {
                         current = cfg;
@@ -692,7 +713,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     });
                 }
-                std::thread::sleep(Duration::from_millis(40));
             }
         });
         (stop, thread)
@@ -784,7 +804,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let drop_app = shutdown.clone();
     timer.start(
         slint::TimerMode::Repeated,
-        Duration::from_millis(100),
+        Duration::from_millis(150),
         move || {
             if let Some(ui) = weak.upgrade() {
                 #[cfg(windows)]

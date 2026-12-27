@@ -135,7 +135,7 @@ slint::slint! {
         keys := FocusScope {
             enabled: root.enabled;
             changed has-focus => {
-                if !self.has-focus && root.listening { root.recording = 0; }
+                if !self.has-focus && root.recording == root.slot { root.recording = 0; }
             }
             key-pressed(e) => {
                 if !root.listening {
@@ -474,6 +474,7 @@ slint::slint! {
         callback action(string);
         callback choose(int);
         callback select-job(int);
+        callback find-unit(int) -> int;
         callback draft-dirty();
         callback term-changed();
 
@@ -1139,6 +1140,7 @@ slint::slint! {
                                 width: 100%; height: 100%;
                                 for value[i] in root.rows : Rectangle {
                                     background: root.selected == i ? Theme.accent-soft : mod(i, 2) == 0 ? Theme.card-bg : Theme.card-alt;
+                                    animate background { duration: 110ms; easing: ease-out; }
                                     height: 58px;
                                     Text { x: 12px; width: parent.width - 24px; text: value; color: Theme.text; font-size: 12px; wrap: word-wrap; overflow: elide; vertical-alignment: center; }
                                     Divider { y: parent.height - 1px; }
@@ -1167,6 +1169,9 @@ slint::slint! {
                         spacing: 6px;
                         if !root.comparison && root.selected >= 0 && root.preview.width > 0 : Image { source: root.preview; width: 120px; height: 84px; image-fit: contain; }
                         if !root.comparison : LineEdit { text <=> root.review; placeholder-text: root.tr("双击条目或在此校对译文", "Review translation"); }
+                        if root.pdf-mode : Button { text: "‹"; enabled: !root.busy && root.selected > 0; clicked => { root.selected -= 1; root.choose(root.selected); } }
+                        if root.pdf-mode : Text { text: (root.selected + 1) + " / " + root.rows.length; color: Theme.muted; vertical-alignment: center; }
+                        if root.pdf-mode : Button { text: "›"; enabled: !root.busy && root.selected + 1 < root.rows.length; clicked => { root.selected += 1; root.choose(root.selected); } }
                         Button { text: root.tr("保存校对", "Save"); enabled: root.selected >= 0 && !root.busy; clicked => { root.action("edit"); } }
                         Button { text: root.tr("暂停分段", "Hold"); enabled: root.selected >= 0; clicked => { root.action("hold"); } }
                         Button { text: root.tr("恢复分段", "Resume"); enabled: root.selected >= 0; clicked => { root.action("resume"); } }
