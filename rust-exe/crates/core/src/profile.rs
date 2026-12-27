@@ -54,6 +54,48 @@ mod tests {
     use rusqlite::Connection;
 
     #[test]
+    #[ignore = "requires INDEX_TRANSLATE_TEST_PROFILE pointing to a 2.x data directory"]
+    fn migrate_profile_copy() -> Result<(), Box<dyn std::error::Error>> {
+        let source = PathBuf::from(
+            std::env::var_os("INDEX_TRANSLATE_TEST_PROFILE").ok_or("missing profile path")?,
+        );
+        let tmp = tempfile::tempdir()?;
+        let mut expected = Vec::new();
+        for (file, tables) in [
+            ("translation_cache.db", &["translation_cache"][..]),
+            ("glossary.db", &["terms"]),
+            ("history.db", &["history"]),
+            ("jobs.db", &["batch_jobs", "batch_units"]),
+            ("proxy_cache.db", &["responses"]),
+        ] {
+            // Test an offline profile without opening SQLite sidecars in the original directory.
+            let copy = tmp.path().join(file);
+            fs::copy(source.join(file), &copy)?;
+            let wal = format!("{file}-wal");
+            if source.join(&wal).try_exists()? {
+                fs::copy(source.join(&wal), tmp.path().join(wal))?;
+            }
+            let snapshot = Connection::open(&copy)?;
+            let check: String = snapshot.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+            assert_eq!(check, "ok", "{file}");
+            for table in tables {
+                let query = format!("SELECT COUNT(*) FROM {table}");
+                let count: i64 = snapshot.query_row(&query, [], |row| row.get(0))?;
+                expected.push((query, count));
+            }
+        }
+        for _ in 0..2 {
+            let db = Store::open(Some(tmp.path()))?;
+            db.snapshot()?;
+            for (query, count) in &expected {
+                let actual: i64 = db.db.query_row(query, [], |row| row.get(0))?;
+                assert_eq!(actual, *count, "{query}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn portable_and_legacy_config() {
         let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let root = dir.path();

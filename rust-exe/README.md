@@ -72,9 +72,16 @@ $env:TEMP = (New-Item -ItemType Directory -Force -Path ./build).FullName
 $env:TMP = $env:TEMP
 ```
 
+验证旧版迁移时，先关闭旧版，指定包含上述五个数据库的目录。下列可选测试会将数据库和 WAL 复制到临时目录，检查 SQLite 完整性，在副本上执行迁移并重开，核对六张业务表的记录数。默认测试不会读取本机旧库。
+
+```powershell
+$env:INDEX_TRANSLATE_TEST_PROFILE = "$env:LOCALAPPDATA\IndexTranslate"
+cargo test --workspace --locked migrate_profile_copy -- --ignored
+```
+
 ## 代码边界与验收
 
 - `apps/desktop` 承载 Slint 窗口、后台命令、文件选择和 Windows 集成。共享工作区使用 Rust 2024。
 - `crates/core` 实现请求与流式解析、提示词、缓存、术语、历史、配置迁移、批量调度和代理。代理复用上游请求处理，独立处理 OpenAI 消息、限流和缓存。
 - `crates/parsers` 实现原生文档解析与回填。`src` 和 `src-tauri` 保留兼容界面与命令适配器，后者使用独立 Cargo.lock，通过路径依赖引用共享核心。
-- 回归覆盖模拟 HTTP、首字降级、流式取消、旧缓存键、事务回滚、旧任务续跑、格式回填和 Windows 原型。发布前仍需在 Windows 10/11 上复核高 DPI、托盘和热键交互，用实际旧库副本验证迁移，补齐多语言提示和原生扩展，并依据 [Slint 授权条款](https://slint.dev/legal/royalty-free/2.0/) 核对发行方式和署名要求。
+- 回归覆盖模拟 HTTP、首字降级、流式取消、旧缓存键、事务回滚、旧任务续跑、格式回填和 Windows 原型。发布前仍需在 Windows 10/11 上复核高 DPI、托盘和热键交互，用更多版本的旧库副本验证迁移，补齐多语言提示和原生扩展，并依据 [Slint 授权条款](https://slint.dev/legal/royalty-free/2.0/) 核对发行方式和署名要求。
