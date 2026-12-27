@@ -1,0 +1,223 @@
+slint::slint! {
+    #[edition="1.19"]
+    import { Button, LineEdit, TextEdit, ComboBox, SpinBox, CheckBox, ListView, Palette } from "std-widgets.slint";
+
+    export component Tray inherits SystemTrayIcon {
+        icon: @image-url("../../../../assets/icon.png");
+        tooltip: "IndexTranslate";
+        callback restore();
+        callback exit-app();
+        Menu {
+            MenuItem { title: "IndexTranslate"; activated => { root.restore(); } }
+            MenuItem { title: "退出 / Exit"; activated => { root.exit-app(); } }
+        }
+    }
+
+    export component Desktop inherits Window {
+        title: "IndexTranslate · Rust";
+        icon: @image-url("../../../../assets/icon.png");
+        min-width: 840px; min-height: 550px;
+        preferred-width: 1080px; preferred-height: 710px;
+        in-out property <bool> english;
+        in-out property <bool> dark;
+        in-out property <int> page;
+        in-out property <int> model;
+        in-out property <int> src;
+        in-out property <int> dst;
+        in property <[string]> languages;
+        in-out property <string> original;
+        in-out property <string> translated;
+        in-out property <string> instruction;
+        in-out property <string> endpoint;
+        in-out property <string> custom;
+        in-out property <string> secret;
+        in-out property <int> port: 8080;
+        in-out property <int> delay: 5;
+        in-out property <int> parallel: 1;
+        in-out property <bool> cache: true;
+        in-out property <bool> fallback: true;
+        in-out property <bool> auto-start: true;
+        in-out property <bool> use-backup;
+        in-out property <bool> dual: true;
+        in-out property <bool> busy;
+        in-out property <int> busy-page: -1;
+        in-out property <int> list-generation: 0;
+        in-out property <bool> online;
+        in-out property <string> stats;
+        in-out property <string> status;
+        in-out property <string> keyword;
+        in-out property <int> history-page;
+        in property <int> history-count;
+        in-out property <string> term;
+        in-out property <string> meaning;
+        in-out property <string> group-name: "默认";
+        in-out property <string> job-id;
+        in-out property <string> job-title;
+        in-out property <string> review;
+        in property <image> preview;
+        in-out property <int> selected: -1;
+        in-out property <[string]> rows;
+        in property <[string]> jobs;
+        callback action(string);
+        callback choose(int);
+        callback select-job(int);
+        changed dark => { Palette.color-scheme = self.dark ? ColorScheme.dark : ColorScheme.light; }
+        pure function tr(a:string,b:string)->string { return root.english ? b : a; }
+        VerticalLayout {
+            padding: 16px; spacing: 12px;
+            HorizontalLayout {
+                spacing: 8px;
+                Image { width: 32px; height: 32px; source: root.icon; }
+                Text { text: "IndexTranslate"; font-size: 19px; font-weight: 700; vertical-alignment:center; }
+                Rectangle { horizontal-stretch:1; }
+                for label[i] in [root.tr("翻译","Translate"),root.tr("历史","History"),root.tr("术语表","Glossary"),root.tr("批量","Batch"),root.tr("设置","Settings")] : Button {
+                    text: label; primary: root.page==i;
+                    clicked => {
+                        root.page=i;
+                        root.rows=[];
+                        root.review="";
+                        root.selected=-1;
+                        root.keyword="";
+                        root.history-page=0;
+                        root.action("refresh");
+                    }
+                }
+            }
+            if root.page==0 || root.page==3 : HorizontalLayout {
+                spacing: 8px;
+                ComboBox { model: root.languages; current-index <=> root.src; }
+                Text { text: "→"; vertical-alignment:center; }
+                ComboBox { model: root.languages; current-index <=> root.dst; }
+                Rectangle { horizontal-stretch: 1; }
+                ComboBox { model: ["Index-Translate-35B-A3B","Index-Translate-9B","Index-Translate-2B","Index-Nailong-9B",root.custom==""? root.tr("备用模型","Custom"):root.custom]; current-index <=> root.model; }
+            }
+            if root.page==0 : VerticalLayout {
+                spacing: 8px;
+                LineEdit { text <=> root.instruction; placeholder-text:root.tr("可选翻译指令","Optional instructions"); }
+                HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        Text { text:root.tr("原文","Source"); font-weight:600; }
+                        TextEdit { text <=> root.original; wrap: word-wrap; }
+                    }
+                    VerticalLayout {
+                        Text { text:root.tr("译文","Translation"); font-weight:600; }
+                        TextEdit { text <=> root.translated; wrap:word-wrap; read-only:true; }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button { text:root.tr("翻译","Translate"); primary:true; enabled:!root.busy && root.original!=""; clicked=>{root.action("translate");} }
+                    Button { text:root.tr("停止","Stop"); enabled:root.busy-page==0; clicked=>{root.action("stop");} }
+                    Button { text:root.tr("清空","Clear"); enabled:!root.busy; clicked=>{root.original=""; root.translated="";} }
+                    Rectangle { horizontal-stretch:1; }
+                    Text { text: root.original.character-count + (root.model==3?" / 96,000":" / 12,000"); vertical-alignment:center; }
+                }
+            }
+            if root.page==1 || root.page==2 : HorizontalLayout {
+                spacing: 8px;
+                LineEdit { text <=> root.keyword; placeholder-text:root.tr("关键词","Search"); accepted=>{root.history-page=0;root.action("refresh");} }
+                Button { text:root.tr("查询","Find"); clicked=>{root.history-page=0;root.action("refresh");} }
+                Button { text:root.tr("删除","Delete"); enabled:root.selected>=0; clicked=>{root.action("delete");} }
+            }
+            if root.page==2 : HorizontalLayout {
+                spacing: 8px;
+                LineEdit { text <=> root.group-name; placeholder-text:root.tr("分组","Group"); }
+                LineEdit { text <=> root.term; placeholder-text:root.tr("术语","Term"); }
+                LineEdit { text <=> root.meaning; placeholder-text:root.tr("译法","Translation"); }
+                Button { text:root.tr("保存","Save"); clicked=>{root.action("term");} }
+            }
+            if root.page==3 : HorizontalLayout {
+                spacing: 6px;
+                Button { text:root.tr("导入","Import"); enabled:!root.busy; clicked=>{root.action("import");} }
+                Button { text:root.tr("开始 / 继续","Resume"); primary:true; enabled:!root.busy && root.job-id!=""; clicked=>{root.action("run");} }
+                Button { text:root.tr("暂停","Pause"); enabled:root.busy-page==3; clicked=>{root.action("pause");} }
+                Button { text:root.tr("停止","Stop"); enabled:root.busy-page==3; clicked=>{root.action("stop");} }
+                Button { text:root.tr("重试失败","Retry"); enabled:!root.busy && root.job-id!=""; clicked=>{root.action("failed");} }
+                Button { text:root.tr("重翻告警","Warnings"); enabled:!root.busy && root.job-id!=""; clicked=>{root.action("warn");} }
+                CheckBox { text: root.tr("双语","Dual"); checked <=> root.dual; }
+                Button { text:root.tr("导出","Export"); enabled:root.job-id!=""; clicked=>{root.action("export");} }
+            }
+            if root.page>0 && root.page<4 : HorizontalLayout {
+                spacing: 10px;
+                if root.page==3 : ListView {
+                    width:210px;
+                    for title[i] in root.jobs: Button {text:title; enabled:!root.busy; clicked=>{root.select-job(i);} }
+                }
+                ListView {
+                    for value[i] in root.rows: Rectangle {
+                        background:root.selected==i? #3498db44 :Palette.alternate-background;
+                        height:58px;
+                        Text {x:10px; width:parent.width - 20px; text:value; wrap:word-wrap; overflow:elide;vertical-alignment:center;}
+                        TouchArea { clicked=>{root.selected=i;root.choose(i);} }
+                    }
+                }
+            }
+            if root.page==1 : HorizontalLayout {
+                spacing:10px;
+                Button {text:root.tr("回填","Restore");enabled:root.selected>=0&&!root.busy; clicked=>{root.action("restore");}}
+                Rectangle {horizontal-stretch:1;}
+                Button {text:"‹";enabled:root.history-page>0;clicked=>{root.history-page -= 1;root.action("refresh");}}
+                Text {text:(root.history-page+1)+" / "+max(1,ceil(root.history-count/30));vertical-alignment:center;}
+                Button {text:"›";enabled:(root.history-page+1)*30<root.history-count;clicked=>{root.history-page += 1;root.action("refresh");}}
+            }
+            if root.page==3 : HorizontalLayout {
+                spacing: 6px;
+                if root.selected>=0 && root.preview.width>0: Image {source:root.preview; width:120px;height:90px;image-fit:contain;}
+                LineEdit {text <=> root.review; placeholder-text:root.tr("校对译文","Review translation");}
+                Button {text:root.tr("保存","Save"); enabled:root.selected>=0; clicked=>{root.action("edit");}}
+                Button {text:root.tr("暂停分段","Hold"); enabled:root.selected>=0; clicked=>{root.action("hold");}}
+                Button {text:root.tr("恢复","Resume"); enabled:root.selected>=0; clicked=>{root.action("resume");}}
+                Button {text:root.tr("重试此条","Retry one"); enabled:root.selected>=0&&!root.busy; clicked=>{root.action("one");}}
+            }
+            if root.page==4 : VerticalLayout {
+                spacing: 10px;
+                Text {text:root.tr("翻译与外观","Translation and appearance");font-weight:700;}
+                HorizontalLayout {
+                    spacing:16px;
+                    CheckBox {checked <=> root.dark; text:root.tr("深色模式","Dark mode");}
+                    CheckBox {checked <=> root.english; text:"English";}
+                    CheckBox {checked <=> root.cache; text:root.tr("结果缓存","Cache");}
+                    CheckBox {checked <=> root.fallback; text:root.tr("自动降级","Fallback");}
+                    Rectangle {horizontal-stretch:1;}
+                }
+                HorizontalLayout {
+                    spacing:12px;
+                    Text {text:root.tr("首字等待 (秒)","First token (s)");vertical-alignment:center;}
+                    SpinBox {minimum:0;maximum:600;value <=> root.delay;}
+                    Text {text:root.tr("批量并发","Batch");vertical-alignment:center;}
+                    SpinBox {minimum:1; maximum:3; value <=> root.parallel;}
+                }
+                Text {text:root.tr("备用端点","OpenAI compatible API");font-weight:700;}
+                HorizontalLayout {
+                    spacing:8px;
+                    LineEdit {text <=> root.endpoint; placeholder-text:"https://…/v1";}
+                    LineEdit {text <=> root.custom; placeholder-text:root.tr("模型名称","Model");}
+                    LineEdit {text <=> root.secret; input-type:password; placeholder-text:"API key";}
+                    Button {text:root.tr("测试连接","Test");enabled:!root.busy;clicked=>{root.action("probe");}}
+                }
+                Text {text:root.tr("本地代理","Local proxy");font-weight:700;}
+                HorizontalLayout {
+                    spacing:8px;
+                    Text {text:"127.0.0.1";vertical-alignment:center;}
+                    SpinBox {value <=> root.port;minimum:1;maximum:65535;enabled:!root.online;}
+                    CheckBox {checked <=> root.auto-start; text:root.tr("自动启动","Auto start");}
+                    CheckBox {checked <=> root.use-backup; text:root.tr("允许备用端点","Use backup");}
+                    Button {text:root.online?root.tr("停止代理","Stop"):root.tr("启动代理","Start");clicked=>{root.action("proxy");}}
+                    Button {text:root.tr("刷新统计","Stats");clicked=>{root.action("stats");}}
+                    Button {text:root.tr("清空代理缓存","Clear cache");clicked=>{root.action("clear");}}
+                }
+                Text {text:root.stats;}
+                Rectangle {vertical-stretch:1;}
+                HorizontalLayout {
+                    spacing:8px;
+                    Button {text:root.tr("保存设置","Save settings");primary:true;clicked=>{root.action("save");}}
+                    Button {text:root.tr("打开日志","Logs");clicked=>{root.action("logs");}}
+                    Rectangle {horizontal-stretch:1;}
+                    Text {text:"IndexTranslate 3.0 · #MadeWithSlint";vertical-alignment:center;}
+                }
+            }
+            Text { text:root.status; overflow:elide; height:24px; }
+        }
+    }
+}

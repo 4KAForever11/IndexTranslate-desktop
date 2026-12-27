@@ -1,0 +1,20 @@
+[package]
+name = "index-core"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tempfile.workspace = true
+regex.workspace = true
+reqwest = { version = "0.12", features = ["json", "stream"] }
+futures-util = "0.3"
+rusqlite = { version = "0.37", features = ["bundled","backup"] }
+sha2 = "0.10"
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors"] }
+base64 = "0.22"

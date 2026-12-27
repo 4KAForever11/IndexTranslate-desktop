@@ -1,16 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod engine;
-mod prompt;
 mod runtime;
-mod store;
-use engine::Engine;
-use std::{fs, io, path::Path};
+use index_core::{
+    batch,
+    engine::{self, proxy, Engine},
+    history,
+    prompt::Request,
+    store,
+};
+use serde_json::Value;
+use std::{fs, io, path::Path, sync::Arc};
+use tauri::{ipc::Channel, State};
 use tauri::{Manager, WebviewWindowBuilder};
 
 #[tauri::command]
 fn library(
-    state: tauri::State<'_, Engine>,
+    state: tauri::State<'_, Arc<Engine>>,
     edit: Option<store::Edit>,
 ) -> Result<serde_json::Value, String> {
     let mut db = state.store.lock().unwrap();
@@ -57,7 +62,9 @@ fn main() {
             } else {
                 store::Store::open(None)?
             };
-            app.manage(Engine::new(db)?);
+            app.manage(Arc::new(Engine::new(db)?));
+            app.manage(engine::proxy::Server::default());
+            app.manage(batch::Queue::default());
             window.build()?;
             Ok(())
         })
@@ -65,14 +72,78 @@ fn main() {
             runtime_info,
             library,
             suggest,
-            engine::translate,
-            engine::fetch_image,
-            engine::cancel
+            history,
+            jobs,
+            run_job,
+            proxy,
+            translate,
+            fetch_image,
+            cancel
         ])
         .run(tauri::generate_context!())
         .expect("failed to run IndexTranslate Desktop");
 }
 
+#[tauri::command]
+async fn translate(
+    state: State<'_, Arc<Engine>>,
+    id: String,
+    request: Request,
+    events: Channel<Value>,
+) -> Result<Value, String> {
+    engine::translate(&state, id, request, |data| events.send(data).is_ok()).await
+}
+#[tauri::command]
+fn cancel(state: State<'_, Arc<Engine>>, id: String) {
+    engine::cancel(&state, id)
+}
+#[tauri::command]
+async fn fetch_image(url: String) -> Result<tauri::ipc::Response, String> {
+    engine::fetch_image(url)
+        .await
+        .map(tauri::ipc::Response::new)
+}
+#[tauri::command]
+async fn history(
+    state: State<'_, Arc<Engine>>,
+    op: String,
+    id: i64,
+    keyword: String,
+    page: u32,
+) -> Result<Value, String> {
+    history::history(&state, op, id, keyword, page)
+}
+#[tauri::command]
+async fn jobs(
+    state: State<'_, Arc<Engine>>,
+    queue: State<'_, batch::Queue>,
+    action: Value,
+) -> Result<Value, String> {
+    batch::jobs(&state, &queue, action).await
+}
+#[tauri::command]
+async fn run_job(
+    state: State<'_, Arc<Engine>>,
+    queue: State<'_, batch::Queue>,
+    id: String,
+    mode: String,
+    request: Request,
+    events: Channel<Value>,
+) -> Result<(), String> {
+    batch::run_job(&state, &queue, id, mode, request, |data| {
+        events.send(data).is_ok()
+    })
+    .await
+}
+#[tauri::command]
+async fn proxy(
+    server: State<'_, proxy::Server>,
+    state: State<'_, Arc<Engine>>,
+    op: String,
+    options: Option<proxy::Options>,
+) -> Result<Value, String> {
+    proxy::proxy(&server, &state, op, options).await
+}
 #[test]
 fn writable_profile_stays_in_place() {
     let base = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();

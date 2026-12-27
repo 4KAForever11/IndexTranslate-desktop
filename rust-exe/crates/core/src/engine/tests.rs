@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::{forms, Edit};
+use crate::store::{Edit, forms};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::thread;
@@ -22,6 +22,73 @@ fn request() -> Request {
     }
 }
 
+#[tokio::test]
+async fn cancel_stream_after_first_chunk_does_not_record() {
+    let (engine, base) = mock(vec![(200, PART.into(), 2000)]);
+    let engine = Arc::new(engine);
+    let mut req = request();
+    req.custom = true;
+    req.endpoint = base;
+    let partial = Mutex::new(String::new());
+    let result = translate(&engine, "cancel-test".into(), req, |e| {
+        if let Some(delta) = e["delta"].as_str() {
+            partial.lock().unwrap().push_str(delta);
+            cancel(&engine, "cancel-test".into());
+        }
+        true
+    })
+    .await;
+    assert_eq!(result.unwrap_err(), "已停止");
+    assert_eq!(*partial.lock().unwrap(), "译");
+    assert_eq!(
+        engine.store.lock().unwrap().snapshot().unwrap()["entries"],
+        0
+    );
+    assert_eq!(
+        crate::history::history(&engine, "list".into(), 0, String::new(), 0).unwrap()["count"],
+        0
+    );
+}
+
+#[tokio::test]
+async fn hold_only_one_of_two_active_segments() {
+    use crate::batch::{Queue, jobs, run_job};
+    let (engine, base) = mock(vec![
+        (200, format!("{PART}{DONE}"), 0),
+        (200, format!("{PART}{DONE}"), 0),
+    ]);
+    let engine = Arc::new(engine);
+    let queue = Queue::default();
+    let mut r = request();
+    r.endpoint = base;
+    r.batch_concurrency = Some(2);
+    let data=jobs(&engine,&queue,json!({"op":"create","title":"parallel","kind":"txt",
+      "options":{"source":"auto","target":"zh","group":"*","model":MODELS[2],"custom":true,"endpoint":r.endpoint},
+      "items":[{"text":"A"},{"text":"B"},{"text":"C"}]})).await.unwrap();
+    let id = data["id"].as_str().unwrap().to_owned();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let run = run_job(&engine, &queue, id.clone(), "pending".into(), r, |e| {
+        if e["start"] == true {
+            let _ = tx.send(e["index"].clone());
+        }
+        true
+    });
+    let control = async {
+        assert_eq!(rx.recv().await, Some(json!(0)));
+        assert_eq!(rx.recv().await, Some(json!(1)));
+        jobs(&engine, &queue, json!({"op":"hold","id":id,"index":1}))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(run, control);
+    result.unwrap();
+    let state = jobs(&engine, &queue, json!({"op":"list","id":id}))
+        .await
+        .unwrap();
+    assert_eq!(state["items"][1]["status"], "paused");
+    assert_eq!(state["jobs"][0]["done"], 2);
+}
+
 #[test]
 fn prompt_and_cache_match_python() {
     let mut r = request();
@@ -31,7 +98,10 @@ fn prompt_and_cache_match_python() {
         "7ac3d0176b0b104e139d87b07a3ebf51e749b6e5d3c734d5bf10da3dca77bee7"
     );
     let p = r.payload(&r.model, &terms, true).unwrap();
-    assert_eq!(p["messages"][0]["content"],"请将以下文本翻译成中文，并且严格遵循所有约束要求。\n\n【源文】\na cat\n\n【约束要求】\n1. 【硬性要求】专名/术语对照: cat→猫\n\n只输出译文，不要有任何额外说明。");
+    assert_eq!(
+        p["messages"][0]["content"],
+        "请将以下文本翻译成中文，并且严格遵循所有约束要求。\n\n【源文】\na cat\n\n【约束要求】\n1. 【硬性要求】专名/术语对照: cat→猫\n\n只输出译文，不要有任何额外说明。"
+    );
     assert_eq!(p["chat_template_kwargs"]["enable_thinking"], false);
     r.instruction = "1. 保留 JSON".into();
     r.text = r#"{"a":"Hi"}"#.into();
@@ -76,11 +146,12 @@ fn custom_never_switches_or_reuses_another_endpoint() {
     assert_eq!(r.base().unwrap(), "http://localhost/v1");
     assert_eq!(candidates(&r), [MODELS[0]]);
     assert_ne!(cache_key(&r, "a", &[]), cache_key(&r, "b", &[]));
-    assert!(r
-        .payload(&r.model, &[], true)
-        .unwrap()
-        .get("chat_template_kwargs")
-        .is_none());
+    assert!(
+        r.payload(&r.model, &[], true)
+            .unwrap()
+            .get("chat_template_kwargs")
+            .is_none()
+    );
 }
 
 #[test]
@@ -138,7 +209,7 @@ fn cache_persists_and_prunes() {
 
 const PART: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"译\"}}]}\r\n\r\n";
 const DONE: &str = "data: [DONE]\n\n";
-fn mock(replies: Vec<(u16, String, u64)>) -> (Engine, String) {
+pub(super) fn mock(replies: Vec<(u16, String, u64)>) -> (Engine, String) {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.local_addr().unwrap());
     thread::spawn(move || {
@@ -224,10 +295,12 @@ async fn partial_never_splices_or_caches() {
     let mut r = request();
     r.model = MODELS[0].into();
     let events = Mutex::new(Vec::new());
-    assert!(engine
-        .execute_at(&r, base, |e| events.lock().unwrap().push(e))
-        .await
-        .is_err());
+    assert!(
+        engine
+            .execute_at(&r, base, |e| events.lock().unwrap().push(e))
+            .await
+            .is_err()
+    );
     assert_eq!(events.lock().unwrap().len(), 2);
     assert_eq!(
         engine.store.lock().unwrap().snapshot().unwrap()["entries"],

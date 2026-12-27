@@ -1,7 +1,7 @@
 use crate::prompt::Request;
-use rusqlite::{params, Connection, OptionalExtension, Result};
+use rusqlite::{Connection, OptionalExtension, Result, params};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     path::Path,
@@ -9,12 +9,12 @@ use std::{
 };
 
 pub struct Store {
-    db: Connection,
+    pub(crate) db: Connection,
     hits: u64,
     lookups: u64,
     persistent: bool,
 }
-fn now() -> f64 {
+pub(crate) fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -135,6 +135,47 @@ impl Store {
                     .unwrap_or(":memory:".into()),
             ],
         )?;
+        for (schema, file) in [
+            ("hist", "history.db"),
+            ("jobs", "jobs.db"),
+            ("proxy", "proxy_cache.db"),
+        ] {
+            let name = dir
+                .map(|p| p.join(file).to_string_lossy().into_owned())
+                .unwrap_or(":memory:".into());
+            db.execute(&format!("ATTACH ? AS {schema}"), [name])?;
+        }
+        for (schema, version) in [
+            ("main", 1),
+            ("hist", 1),
+            ("jobs", 1),
+            ("proxy", 1),
+            ("glossary", 2),
+        ] {
+            let old: i64 =
+                db.query_row(&format!("PRAGMA {schema}.user_version"), [], |r| r.get(0))?;
+            if old > version {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            if let Some(root) = dir.filter(|_| old < version) {
+                let existing: bool = db.query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM {schema}.sqlite_master WHERE type='table')"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )?;
+                if existing {
+                    let backup = root.join(format!("{schema}-v{old}-{}.bak", now()));
+                    db.backup(schema, backup, None)?;
+                }
+            }
+        }
+        let tx = db.unchecked_transaction()?;
+        let v1:bool=db.query_row("SELECT count(*)>0 AND sum(name='group_name')=0 FROM pragma_table_info('terms','glossary')",[],|r|r.get(0))?;
+        if v1 {
+            db.execute_batch("ALTER TABLE glossary.terms RENAME TO terms_legacy;")?;
+        }
         db.execute_batch("CREATE TABLE IF NOT EXISTS translation_cache(cache_key TEXT PRIMARY KEY,result_text TEXT NOT NULL,engine_used TEXT NOT NULL DEFAULT '',model_used TEXT NOT NULL DEFAULT '',updated_at REAL NOT NULL);
  CREATE INDEX IF NOT EXISTS idx_translation_cache_used ON translation_cache(updated_at);
  CREATE TABLE IF NOT EXISTS glossary.groups(name TEXT PRIMARY KEY COLLATE NOCASE,enabled INTEGER NOT NULL DEFAULT 1,sort INTEGER NOT NULL DEFAULT 0);
@@ -142,6 +183,22 @@ impl Store {
  CREATE INDEX IF NOT EXISTS glossary.idx_terms_group ON terms(group_name);
  PRAGMA glossary.user_version=2;
  INSERT INTO groups(name) SELECT '默认' WHERE NOT EXISTS (SELECT 1 FROM groups);")?;
+        if v1 {
+            db.execute_batch("INSERT INTO glossary.terms(term,translation,created_at) SELECT term,translation,created_at FROM glossary.terms_legacy;DROP TABLE glossary.terms_legacy;")?;
+        }
+        db.execute_batch(include_str!("schema.sql"))?;
+        if !db
+            .prepare("SELECT * FROM history")?
+            .column_names()
+            .contains(&"source_process")
+        {
+            db.execute(
+                "ALTER TABLE history ADD COLUMN source_process TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        db.execute_batch("PRAGMA main.user_version=1; PRAGMA hist.user_version=1; PRAGMA jobs.user_version=1; PRAGMA proxy.user_version=1;")?;
+        tx.commit()?;
         Ok(Self {
             db,
             hits: 0,
@@ -282,12 +339,13 @@ impl Store {
                         continue;
                     }
                     tx.execute("INSERT INTO terms(term,translation,group_name,created_at) VALUES(?,?,?,datetime('now','localtime')) ON CONFLICT(term,group_name) DO UPDATE SET translation=excluded.translation",params![k,v,name])?;
-                    if (plural || past) && !v.is_empty() {
-                        if let Some((a, b)) = forms(k) {
-                            for (add, form) in [(plural, a), (past, b)] {
-                                if add {
-                                    tx.execute("INSERT OR IGNORE INTO terms(term,translation,group_name) VALUES(?,?,?)",params![form,v,name])?;
-                                }
+                    if (plural || past)
+                        && !v.is_empty()
+                        && let Some((a, b)) = forms(k)
+                    {
+                        for (add, form) in [(plural, a), (past, b)] {
+                            if add {
+                                tx.execute("INSERT OR IGNORE INTO terms(term,translation,group_name) VALUES(?,?,?)",params![form,v,name])?;
                             }
                         }
                     }

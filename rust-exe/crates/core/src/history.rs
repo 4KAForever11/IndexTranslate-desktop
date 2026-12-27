@@ -1,0 +1,99 @@
+use crate::{engine::Engine, prompt::Request, store::Store};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use rusqlite::{Result, params};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+pub fn record(store: &mut Store, r: &Request, answer: &Value, elapsed: i64) -> Result<()> {
+    if r.history_limit == Some(0) {
+        return Ok(());
+    }
+    let tx = store.db.transaction()?;
+    let image = !r.image.is_empty();
+    let thumb = r
+        .thumbnail
+        .split_once(',')
+        .and_then(|(_, b)| STANDARD.decode(b).ok());
+    tx.execute("INSERT INTO history(ts,kind,source_lang,target_lang,model,source_text,result_text,image_thumb,elapsed_ms,source_process)
+ VALUES(strftime('%Y-%m-%dT%H:%M:%S','now','localtime'),?,?,?,?,?,?,?,?,?)",
+ params![if image{"image"}else{"text"},r.source,r.target,answer["model"].as_str(),r.text,answer["text"].as_str(),thumb,elapsed,r.source_process])?;
+    let limit = r.history_limit.unwrap_or(500);
+    if limit > 0 {
+        tx.execute(
+            "DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT ?)",
+            [limit],
+        )?;
+    }
+    tx.commit()
+}
+fn query(store: &Store, op: &str, id: i64, keyword: &str, page: u32) -> Result<Value> {
+    let db = &store.db;
+    match op {
+        "delete" => {
+            db.execute("DELETE FROM history WHERE id=?", [id])?;
+        }
+        "clear" => {
+            db.execute("DELETE FROM history", [])?;
+        }
+        _ => {}
+    }
+    let like = format!("%{}%", keyword.trim());
+    let filter =
+        "FROM history WHERE source_text LIKE ?1 OR result_text LIKE ?1 OR source_process LIKE ?1";
+    let count: i64 = db.query_row(&format!("SELECT COUNT(*) {filter}"), [&like], |row| {
+        row.get(0)
+    })?;
+    let mut stmt=db.prepare(&format!("SELECT id,ts,kind,source_lang,target_lang,model,source_text,result_text,image_thumb,elapsed_ms,source_process {filter} ORDER BY id DESC LIMIT 30 OFFSET ?2"))?;
+    let rows=stmt.query_map(params![like,i64::from(page)*30],|r|{
+ let thumb:Option<Vec<u8>>=r.get(8)?;
+ let s=|i:usize|r.get::<_,String>(i);
+ Ok(json!({"id":r.get::<_,i64>(0)?,"ts":s(1)?,"kind":s(2)?,"source":s(3)?,"target":s(4)?,"model":s(5)?,"text":s(6)?,"result":s(7)?,"thumb":thumb.map(|b|format!("data:{};base64,{}","image/jpeg",STANDARD.encode(b))),"elapsed":r.get::<_,i64>(9)?,"process":s(10)?}))
+ })?.collect::<Result<Vec<_>>>()?;
+    Ok(json!({"count":count,"rows":rows}))
+}
+
+pub fn history(
+    state: &Arc<Engine>,
+    op: String,
+    id: i64,
+    keyword: String,
+    page: u32,
+) -> Result<Value, String> {
+    query(&state.store.lock().unwrap(), &op, id, &keyword, page).map_err(|e| e.to_string())
+}
+
+#[test]
+fn search_trim_and_clear() {
+    let mut store = Store::open(None).unwrap();
+    record(
+        &mut store,
+        &Request {
+            history_limit: Some(0),
+            ..Default::default()
+        },
+        &Value::Null,
+        0,
+    )
+    .unwrap();
+    assert_eq!(query(&store, "", 0, "", 0).unwrap()["count"], 0);
+    for source in ["old", "new"] {
+        record(
+            &mut store,
+            &Request {
+                text: source.into(),
+                history_limit: Some(1),
+                source_process: "editor".into(),
+                ..Default::default()
+            },
+            &json!({"model":"2B","text":"译文"}),
+            25,
+        )
+        .unwrap();
+    }
+    assert_eq!(query(&store, "", 0, "old", 0).unwrap()["count"], 0);
+    assert_eq!(
+        query(&store, "", 0, "editor", 0).unwrap()["rows"][0]["text"],
+        "new"
+    );
+    assert_eq!(query(&store, "clear", 0, "", 0).unwrap()["count"], 0);
+}

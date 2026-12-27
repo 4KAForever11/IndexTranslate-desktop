@@ -1,0 +1,10 @@
+[package]
+name = "index-parsers"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+serde_json.workspace = true
+regex.workspace = true
+encoding_rs = "0.8"

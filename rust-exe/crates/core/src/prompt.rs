@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 pub const LONG: &str = "Index-Nailong-9B";
@@ -33,11 +33,15 @@ pub struct Request {
     pub temperature: f64,
     pub timeout: u64,
     pub max_tokens: Option<usize>,
+    pub thumbnail: String,
+    pub history_limit: Option<u32>,
+    pub batch_concurrency: Option<usize>,
+    pub source_process: String,
 }
 
 fn language(code: &str) -> Option<&'static str> {
     static CATALOG: LazyLock<Value> =
-        LazyLock::new(|| serde_json::from_str(include_str!("../../src/catalog.json")).unwrap());
+        LazyLock::new(|| serde_json::from_str(include_str!("../../../src/catalog.json")).unwrap());
     CATALOG["languages"]
         .as_array()?
         .iter()
@@ -156,24 +160,12 @@ impl Request {
                     .map(|(i, r)| format!("{}. {r}", i + 1))
                     .collect::<Vec<_>>()
                     .join("\n");
-                format!("请将以下{src}文本翻译成{dst}，并且严格遵循所有约束要求。\n\n【源文】\n{text}\n\n【约束要求】\n{rules}\n\n{suffix}")
+                format!(
+                    "请将以下{src}文本翻译成{dst}，并且严格遵循所有约束要求。\n\n【源文】\n{text}\n\n【约束要求】\n{rules}\n\n{suffix}"
+                )
             };
             let budget = if long {
-                let estimate: usize = prompt
-                    .chars()
-                    .map(|c| if c.is_ascii() { 1 } else { c.len_utf16() * 2 })
-                    .sum();
-                let cap = 260096usize.saturating_sub(estimate).min(131072);
-                if cap < 1024 {
-                    return Err("长文上下文不足，请缩短原文或术语表".into());
-                }
-                let tokens = self
-                    .max_tokens
-                    .unwrap_or((prompt.chars().count() * 2 + 1024).clamp(4096, cap));
-                if tokens == 0 || tokens > cap {
-                    return Err(format!("max_tokens 应在 1 到 {cap} 之间"));
-                }
-                tokens
+                long_budget(&prompt, self.max_tokens)?
             } else {
                 (n * 5 / 4 + 256).clamp(1024, 4096)
             };
@@ -185,4 +177,20 @@ impl Request {
         }
         Ok(data)
     }
+}
+
+pub fn long_budget(prompt: &str, max: Option<usize>) -> Result<usize, String> {
+    let estimate: usize = prompt
+        .chars()
+        .map(|c| if c.is_ascii() { 1 } else { c.len_utf16() * 2 })
+        .sum();
+    let cap = 260096usize.saturating_sub(estimate).min(131072);
+    if cap < 1024 {
+        return Err("长文上下文不足，请缩短原文或术语表".into());
+    }
+    let tokens = max.unwrap_or((prompt.chars().count() * 2 + 1024).clamp(4096, cap));
+    if tokens == 0 || tokens > cap {
+        return Err(format!("max_tokens 应在 1 到 {cap} 之间"));
+    }
+    Ok(tokens)
 }

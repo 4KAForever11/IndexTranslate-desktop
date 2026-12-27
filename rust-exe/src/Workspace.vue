@@ -3,16 +3,21 @@ import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { ArrowLeftRight, ImagePlus, Copy, Eraser, Square, Play, X, PlugZap, Link } from '@lucide/vue'
 import Glossary from './Glossary.vue'
+import History from './History.vue'
+import ProxyPanel from './ProxyPanel.vue'
+import Batch from './Batch.vue'
+import {encode,thumbnail} from './images'
 import { library, warning, update, enabled, conflicts } from './library'
 import { languages, styles } from './catalog.json'
 
 defineProps<{ tab: string }>()
+const emit=defineEmits<{translate:[]}>()
 const models = ['Index-Translate-35B-A3B','Index-Translate-9B','Index-Translate-2B','Index-Nailong-9B']
 const labels = ['35B · 旗舰','9B · 均衡','2B · 极速','9B · 长文']
 const prefs = reactive({
   source:'auto', target:'zh', model:models[0], style:'plain', group:'*',
   endpoint:'', customModel:'', stream:true, fallback:true, firstSeconds:5,
-  cache:true, days:7, capacity:10000, timeout:120, temperature:0
+  cache:true, days:7, capacity:10000, timeout:120, temperature:0, historyLimit:500
 })
 try { Object.assign(prefs, JSON.parse(localStorage.getItem('preferences') || '{}')) } catch { /* defaults */ }
 watch(prefs, () => localStorage.setItem('preferences', JSON.stringify(prefs)))
@@ -56,30 +61,29 @@ async function download(){
 async function loadImage(file?: Blob) {
   if (!file || running.value) return
   try {
-    const pic = await createImageBitmap(file)
-    const canvas = document.createElement('canvas')
-    const ratio = Math.min(1, 2048 / Math.max(pic.width,pic.height))
-    canvas.width = Math.max(1, Math.round(pic.width*ratio))
-    canvas.height = Math.max(1, Math.round(pic.height*ratio))
-    const ctx = canvas.getContext('2d')!
-    ctx.fillStyle = 'white'
-    ctx.fillRect(0,0,canvas.width,canvas.height)
-    ctx.drawImage(pic,0,0,canvas.width,canvas.height)
-    pic.close()
-    if (running.value) return
-    let encoded = canvas.toDataURL('image/png')
-    for (const quality of [0.92,0.82,0.72]) {
-      if (encoded.length * 0.75 <= 4194304) break
-      encoded = canvas.toDataURL('image/jpeg',quality)
-    }
-    if (encoded.length * 0.75 > 4194304) throw new Error('图片太大')
+    const encoded=await encode(file)
+    if(running.value)return
     image.value = encoded
     status.value = '图片已就绪'
     if (prefs.model === models[3]) prefs.model = models[0]
   } catch { status.value = '无法读取图片' }
   if (imageInput.value) imageInput.value.value = ''
 }
-interface Result { model:string; terms:string[]; text:string; cached:boolean; cacheError?:boolean }
+interface Result { model:string; terms:string[]; text:string; cached:boolean; cacheError?:boolean; historyError?:boolean }
+function restore(row:{source:string;target:string;model:string;text:string;result:string;thumb:string},again:boolean){
+  if(running.value)return
+  prefs.source=row.source
+  prefs.target=row.target
+  const available=models.includes(row.model)||row.model===prefs.customModel
+  if(available)prefs.model=models.includes(row.model)?row.model:'custom'
+  source.value=row.text
+  result.value=row.result
+  image.value=row.thumb||''
+  terms.value=[]
+  status.value=available?'已回填':'历史模型未配置，请重新选择'
+  emit('translate')
+  if(again&&available)translate()
+}
 function request(probe:boolean){
   const custom = probe || prefs.model === 'custom'
   const style = styles.find(s=>s.id===prefs.style)?.text
@@ -122,10 +126,11 @@ async function translate(){
     }
   }
   try {
-    const answer = await invoke<Result>('translate',{id,request:request(false),events})
+    const answer = await invoke<Result>('translate',{id,request:{...request(false),thumbnail:await thumbnail(image.value)},events})
     result.value = answer.text
     terms.value = answer.terms
     status.value = (answer.cached ? '缓存命中' : answer.cacheError ? '完成，缓存写入失败' : '完成')+' · '+answer.model
+    if(answer.historyError)status.value+=' · 历史写入失败'
   } catch(e) { status.value = String(e) }
   finally { running.value=''; await update() }
 }
@@ -138,7 +143,8 @@ async function copy(){
 <template>
   <p v-if="warning" class="warn">{{warning}}</p>
   <div v-show="tab==='术语表'"><Glossary/></div>
-  <div v-show="tab==='翻译'">
+  <History :active="tab==='历史'" :busy="!!running" @load="restore"/>
+  <div v-show="tab==='翻译'||tab==='批量'">
     <fieldset :disabled="!!running">
       <div class="bar">
         <select v-model="prefs.source" aria-label="源语言">
@@ -150,7 +156,7 @@ async function copy(){
           <option v-for="[k,v] in languages" :key="k" :value="k">{{v}}</option>
         </select>
         <select aria-label="模型" v-model="prefs.model">
-          <option v-for="(m,i) in models" :key="m" :value="m" :disabled="i===3&&!!image">{{labels[i]}}</option>
+          <option v-for="(m,i) in models" :key="m" :value="m" :disabled="i===3&&!!image&&tab==='翻译'">{{labels[i]}}</option>
           <option v-if="customReady || prefs.model==='custom'" value="custom">备用 · {{prefs.customModel || '未配置'}}</option>
         </select>
         <select aria-label="术语" v-model="prefs.group">
@@ -164,7 +170,8 @@ async function copy(){
         <input v-if="prefs.model===models[3]" type="number" min="1" max="131072" placeholder="max_tokens" v-model="maxTokens"/>
       </div>
     </fieldset>
-    <div class="editors">
+    <div v-show="tab==='批量'"><Batch :active="tab==='批量'" :options="()=>({...request(false),text:'',image:'',key:key,endpoint:prefs.endpoint.trim()})"/></div>
+    <div v-show="tab==='翻译'" class="editors">
       <section @dragover.prevent @drop.prevent="loadImage($event.dataTransfer?.files[0])">
         <div class="top"><strong>原文</strong>
           <input ref="imageInput" type="file" hidden accept="image/*" @change="loadImage(imageInput?.files?.[0])">
@@ -187,7 +194,7 @@ async function copy(){
         <small role="status">{{status}}</small>
       </section>
     </div>
-    <div class="bar">
+    <div v-show="tab==='翻译'" class="bar">
       <button class="primary" :disabled="!!running||(!source.trim()&&!image)||count>limit" @click="translate"><Play/>翻译</button>
       <button :disabled="!running" @click="invoke('cancel',{id:running})"><Square/>停止</button>
       <span v-if="overlap.length && prefs.group==='*'" class="warn">跨组冲突 · {{overlap.join('、')}}</span>
@@ -212,6 +219,8 @@ async function copy(){
       <label>超时（秒）<input type="number" v-model="prefs.timeout" min="1" max="3600"></label>
       <label>温度<input type="number" v-model="prefs.temperature" min="0" step="0.1" max="2"></label>
     </div>
+    <label>历史保留条数<input v-model="prefs.historyLimit" type="number" min="0"></label>
+    <ProxyPanel :active="tab==='设置'" :endpoint="prefs.endpoint" :model="prefs.customModel" :secret="key" :first-seconds="prefs.firstSeconds"/>
     <h2>翻译缓存</h2>
     <div class="bar">
       <label><input type="checkbox" v-model="prefs.cache">启用</label>

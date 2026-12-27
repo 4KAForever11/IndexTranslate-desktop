@@ -4,8 +4,8 @@ import { CircleAlert, CircleCheck, Cpu, Layers, Monitor, Moon, RefreshCw, Sun } 
 import icon from '../../assets/icon.png'
 import { readRuntime, type RuntimeInfo } from './runtime'
 import Workspace from './Workspace.vue'
-import { Languages, BookOpen, Settings, Info } from '@lucide/vue'
-const tabs = [['翻译', Languages], ['术语表', BookOpen], ['设置', Settings], ['关于', Info]] as const
+import { Languages, BookOpen, Settings, Info, History, Files } from '@lucide/vue'
+const tabs = [['翻译', Languages], ['历史',History], ['术语表', BookOpen], ['批量',Files], ['设置', Settings], ['关于', Info]] as const
 const tab = ref('翻译')
 
 const themes = [
@@ -59,7 +59,7 @@ onMounted(refresh)
           <component :is="icon" :size="16" />{{ name }}
         </button>
       </nav>
-      <Workspace v-show="tab !== '关于'" :tab="tab"/>
+      <Workspace v-show="tab !== '关于'" :tab="tab" @translate="tab='翻译'"/>
       <div v-show="tab === '关于'">
       <h2>运行环境</h2>
       <section aria-label="运行环境">

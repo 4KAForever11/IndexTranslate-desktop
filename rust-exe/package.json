@@ -9,12 +9,16 @@
     "tauri": "tauri",
     "desktop": "tauri dev",
     "desktop:build": "tauri build --no-bundle",
-    "test": "cargo test --locked --manifest-path src-tauri/Cargo.toml"
+    "test": "npm run test:documents && cargo test --workspace --locked && cargo test --locked --manifest-path src-tauri/Cargo.toml",
+    "test:documents": "node --experimental-strip-types --test tests/documents.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
     "@lucide/vue": "^1.96.0",
     "papaparse": "^5.5.3",
+    "pdfjs-dist": "^5.4.624",
+    "pdf-lib": "^1.17.1",
+    "jsonc-parser": "^3.3.1",
     "vue": "^3.5.0"
   },
   "devDependencies": {

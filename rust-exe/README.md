@@ -1,50 +1,80 @@
 # IndexTranslate Desktop 开发预览版
 
-`rust-rewrite` 分支的第二阶段工程。Windows 窗口用 Tauri 2 承载 Vue 3 和 TypeScript。翻译、术语表和设置页可用。关于页可检查 Rust 连接和运行环境。
+`rust-rewrite` 分支对应总方案的阶段 0～3。两个 Windows 桌面入口共用 Rust 翻译引擎、SQLite 数据层、批量任务队列和 Axum 代理，默认各用独立数据目录。仓库根目录仍保留 Python 2.x。
 
-预览版使用独立标识 `com.indextranslate.desktop.preview`，与仓库根目录的 Python 2.x 应用共用图标。它不读取旧版配置、密钥或数据库，也不启动代理、扩展或自动更新。
+| 入口 | 适合验证 | 可执行文件 |
+| --- | --- | --- |
+| Slint 原生版 | 翻译、历史、基础术语管理、设置、批量文档和图片、本地代理、托盘和热键 | `target/debug/index-native.exe` |
+| Tauri 2 + Vue 3 兼容版 | 扩展术语操作、图片校对回填、PDF 文本提取和双语导出、代理配置 | `src-tauri/target/release/index-translate-desktop.exe` |
 
-## 翻译与数据
+## 启动原生版
 
-- 内置模型支持 35B、9B、2B 和 Index-Nailong-9B。普通输入上限为 12,000 个字符，长文上限为 96,000 个字符。长文只支持文字，实际输出预算还受提示词和术语占用影响。
-- 点击翻译或按 Ctrl+Enter 发起请求，停止会保留已显示的译文。自动降级只在首字出现前生效，默认等待 5 秒，设为 0 可关闭首字计时。429 会使对应端点的当前模型冷却 30 秒。
-- 在设置页填写 OpenAI 兼容端点和模型，测试通过后可在翻译页选择备用模型。密钥仅本次会话有效。手动选择后仅请求指定服务。测试发送固定短句并绕过缓存。
-- 术语表可分组启用、编辑、搜索、导入 TXT、TSV 或 CSV，并按组导出 TSV。勾选复数或过去式会在保存时生成规则词形。文本只取最长的 40 条命中，图片没有参考文本时会发送选中范围内全部有效术语。
-- 缓存和术语分别存放在应用数据目录的 `translation_cache.db` 和 `glossary.db`。默认目录拒绝写入时使用 EXE 同级的 `IndexTranslatePreviewData`。数据库不可用时退回内存并显示提示。缓存沿用 2.x 请求键格式，默认保留 7 天、最多 10,000 条。图片、取消和不完整译文不写入缓存。
-
-## 本地运行
-
-WebView2 默认使用当前用户的应用数据目录。遇到写入权限拒绝时，预览版会在可执行文件旁创建独立临时目录。该目录仅供本次 WebView2 会话使用。
-
-在 Windows x64 上准备 Node.js 22.12+ 或 24、npm、稳定版 Rust MSVC 工具链、Visual Studio C++ 生成工具、Windows SDK 和 WebView2 运行时。从仓库根目录打开 PowerShell。
+准备 Windows x64、稳定版 Rust MSVC 工具链、Visual Studio C++ 生成工具和 Windows SDK。以下命令在 `rust-exe` 目录运行。
 
 ```powershell
-Set-Location rust-exe
+cargo run --locked -p index-native
+```
+
+在设置中保存语言、主题、模型、首字等待时间、并发数和代理配置。备用端点支持 OpenAI 兼容接口，测试连接会发送固定短句并绕过缓存。Windows 上保存密钥时使用当前用户的 DPAPI，原生版不会自动采用旧版明文密钥。托盘菜单和 Ctrl+Alt+F9 可以恢复窗口。设置页可打开数据目录下的 `native.log`。
+
+### 数据与迁移
+
+- 原生版默认使用 `%LOCALAPPDATA%\IndexTranslateRustPreview`，建目录失败时尝试 EXE 同级的同名目录。测试旧版数据时，先退出旧版并复制整个数据目录，再将环境变量 `INDEX_TRANSLATE_HOME` 设为副本的绝对路径。
+- `--legacy-profile` 会直接读写 2.x 数据目录 `%LOCALAPPDATA%\IndexTranslate`。显式指定的 `INDEX_TRANSLATE_HOME` 优先。避免两个程序同时操作同一目录。
+- 配置保留未知字段。数据库包括 `translation_cache.db`、`glossary.db`、`history.db`、`jobs.db` 和 `proxy_cache.db`。迁移已有表前生成带版本和时间戳的 `.bak`，使用事务更新，拒绝打开版本过新的库。
+- 新任务保存原文快照、分段和翻译选项，不在任务中保存 API 密钥。旧文本任务可以从已有分段续跑。缺少原文快照的旧任务无法可靠还原原始排版，旧图片任务需要重新导入。
+
+## 翻译与批量
+
+- 内置 35B、9B、2B 和 Index-Nailong-9B。普通输入上限 12,000 字符，长文上限 96,000 字符。长文模型只支持文字，实际输出预算受提示词和术语占用影响。
+- 流式翻译停止后保留已显示的译文。自动降级仅在首字出现前生效，默认等待 5 秒，设为 0 关闭首字计时。429 会使对应端点的当前模型冷却 30 秒。手动选择备用模型只请求指定服务。
+- 文本缓存沿用 2.x 请求键格式，默认保留 7 天、最多 10,000 条。图片、取消和不完整译文不写入缓存。文本最多使用 40 条匹配术语。
+- 原生版可多选 TXT、Markdown、SRT、VTT、JSON 和图片。文本支持 UTF-8、UTF-16 和 GBK。按格式回填译文，保留字幕时间轴、JSON 键和 Markdown 代码块。图片按自然顺序分组，可查看缩略图和导出 Markdown 汇总。
+- 任务逐段保存，支持暂停、停止、恢复、单段暂停、编辑译文、重试失败和仅重翻占位符告警。原生版可设置单个任务内 1～3 段并发。
+- 兼容版支持术语分组和词形扩展、TXT/TSV/CSV 术语导入、图片 JSON/CSV 校对回填，以及 PDF.js 文本提取。双语 PDF 目前使用栅格化页面，导出文字不可选中。原生 PDF、OCR 和语音扩展留在阶段 5。
+
+## 本地代理
+
+原生版默认尝试启动代理，可在设置中关闭自动启动。客户端的 OpenAI Base URL 默认为 `http://127.0.0.1:8080/v1`。如同时运行多个版本，请为各代理选择不同端口。修改配置后重启代理生效。
+
+- `GET /v1/models` 列出模型，`POST /v1/chat/completions` 支持 JSON 和 SSE。
+- `GET /v1/health` 和 `GET /v1/stats` 返回服务状态、缓存命中率、排队数和等待 P95。
+- 默认最多 4 个并发请求，每秒 3 个请求，独立代理缓存容量 2,000 条。代理只监听回环地址。启用备用端点前请确认允许将客户端输入转发给该服务。
+
+## 启动兼容版
+
+另需 Node.js 22.12+ 或 24、npm 和 WebView2 运行时。
+
+```powershell
 npm ci
 npm run desktop
 ```
 
-Tauri 会启动仅监听 `127.0.0.1:1420` 的 Vite 服务。单独执行 `npm run dev` 只预览网页，页面会提示无法连接桌面服务。启动桌面开发模式前请先关闭独立的预览服务。
+Vite 监听 `127.0.0.1:1420`。仅运行 `npm run dev` 时网页无法调用桌面命令。兼容版使用独立标识 `com.indextranslate.desktop.preview`，默认数据目录不可写时尝试 EXE 同级的 `IndexTranslatePreviewData`，数据库不可用时提示并退回内存。备用密钥仅本次会话有效。
 
 ## 验证和构建
 
-在 `rust-exe` 下执行以下命令。
-
 ```powershell
-npm test
-npm run build
-npm run desktop:build
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo run --locked -p index-native -- --smoke-test
 ```
 
-- `npm test` 使用 Cargo.lock 执行 Rust 测试，覆盖运行信息、提示词、缓存、术语匹配、长文预算、模拟 HTTP 响应、超时与降级。
-- `npm run build` 先执行 Vue 类型检查，再生成静态资源。
-- `npm run desktop:build` 自动执行前端构建，并将资源嵌入 `src-tauri/target/release/index-translate-desktop.exe`。该命令不生成安装包或发布更新。
+原生冒烟测试使用 EXE 旁的临时目录，轮流打开五个页面后退出。执行前关闭已有原生实例。将参数改成 `--smoke-test-live` 会向公网 2B 发送固定短句 `Good morning.`，再验证第二次翻译命中缓存。可将 `INDEX_TRANSLATE_SMOKE_IMAGES` 指向已有目录保存截图。
 
-验收时关闭 Vite 并打开 EXE。在关于页确认 Rust 核心已连接。添加术语并翻译含该术语的句子，确认出现命中提示。重复翻译应命中缓存，修改译法后应重新请求。中途停止时检查是否保留已收到的内容。
+安装前端依赖后，`npm test` 可依次运行文档测试、Rust 工作区测试和 Tauri 测试。`npm run desktop:build` 会检查 TypeScript、构建 Vue 静态资源并嵌入兼容版 EXE，不生成安装包或发布更新。
 
-## 代码边界
+如果 Windows 的默认临时目录不可写，SQLite 编译或前端构建可能失败。本次验证在当前 PowerShell 会话中指定了项目内的临时目录，然后重新执行测试和构建。
 
-- `src/App.vue` 负责界面和交互。通过 `src/runtime.ts` 调用桌面命令。
-- `src-tauri/src/main.rs` 负责 Tauri 启动和命令注册。`src-tauri/src/runtime.rs` 负责生成运行信息。
-- `src/Workspace.vue` 和 `src/Glossary.vue` 负责翻译和术语交互。`src-tauri/src/engine.rs` 负责网络、重试、取消和流式事件。`prompt.rs` 生成请求体，`store.rs` 管理缓存与术语。
-- 代理、批量任务、旧数据及 Python 扩展兼容按后续阶段处理。完成全部迁移和回归后再合并到主分支并发布 3.0。
+```powershell
+$env:TEMP = (New-Item -ItemType Directory -Force -Path ./build).FullName
+$env:TMP = $env:TEMP
+```
+
+## 代码边界与验收
+
+- `apps/desktop` 承载 Slint 窗口、后台命令、文件选择和 Windows 集成。共享工作区使用 Rust 2024。
+- `crates/core` 实现请求与流式解析、提示词、缓存、术语、历史、配置迁移、批量调度和代理。代理复用上游请求处理，独立处理 OpenAI 消息、限流和缓存。
+- `crates/parsers` 实现原生文档解析与回填。`src` 和 `src-tauri` 保留兼容界面与命令适配器，后者使用独立 Cargo.lock，通过路径依赖引用共享核心。
+- 回归覆盖模拟 HTTP、首字降级、流式取消、旧缓存键、事务回滚、旧任务续跑、格式回填和 Windows 原型。发布前仍需在 Windows 10/11 上复核高 DPI、托盘和热键交互，用实际旧库副本验证迁移，补齐多语言提示和原生扩展，并依据 [Slint 授权条款](https://slint.dev/legal/royalty-free/2.0/) 核对发行方式和署名要求。

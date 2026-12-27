@@ -1,0 +1,255 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod pictures;
+#[cfg(windows)]
+mod platform;
+mod services;
+mod view;
+use index_core::{engine::Engine, profile, prompt::MODELS, store::Store};
+use serde_json::{Value, json};
+use services::{App, Command};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use std::{env, fs, path::PathBuf, sync::Arc, time::Duration};
+use view::{Desktop, Tray};
+
+fn strings(items: impl IntoIterator<Item = String>) -> ModelRc<SharedString> {
+    std::rc::Rc::new(VecModel::from(
+        items
+            .into_iter()
+            .map(SharedString::from)
+            .collect::<Vec<_>>(),
+    ))
+    .into()
+}
+fn value(s: &Value) -> &str {
+    s.as_str().unwrap_or_default()
+}
+fn restore(w: &Desktop, p: &Value, langs: &[Value]) {
+    let lang = |key: &str, default: i32| {
+        langs
+            .iter()
+            .position(|pair| pair[0] == p[key])
+            .map_or(default, |i| i as i32)
+    };
+    w.set_src(lang("source_lang", 0));
+    w.set_dst(lang("target_lang", 1));
+    w.set_model(
+        MODELS
+            .iter()
+            .position(|m| p["model"] == *m)
+            .map_or(if p["model"] == "custom" { 4 } else { 0 }, |i| i as i32),
+    );
+    w.set_instruction(value(&p["instruction"]).into());
+    w.set_dark(p["theme"] == "dark");
+    w.set_english(p["ui_language"] == "en");
+    w.set_cache(p["cache_enabled"] != false);
+    w.set_fallback(p["fallback_enabled"] != false);
+    w.set_auto_start(p["autostart_proxy"] != false);
+    w.set_use_backup(p["native_proxy_backup"] == true);
+    w.set_port(p["proxy_port"].as_i64().unwrap_or(8080).clamp(1, 65535) as i32);
+    w.set_parallel(p["batch_concurrency"].as_i64().unwrap_or(1).clamp(1, 3) as i32);
+    w.set_delay(
+        p["fallback_first_token"]
+            .as_i64()
+            .unwrap_or(5)
+            .clamp(0, 600) as i32,
+    );
+    w.set_endpoint(value(&p["fallback_api_base"]).into());
+    w.set_custom(value(&p["fallback_model"]).into());
+    #[cfg(windows)]
+    if let Ok(cipher) = serde_json::from_value::<Vec<u8>>(p["native_dpapi"].clone())
+        && let Ok(data) = platform::protect(&cipher, true)
+        && let Ok(key) = String::from_utf8(data)
+    {
+        w.set_secret(key.into());
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    let _instance = platform::Instance::acquire("Local\\IndexTranslateRustPreview")?;
+    let live = env::args().any(|s| s == "--smoke-test-live");
+    let testing = live || env::args().any(|s| s == "--smoke-test");
+    let ephemeral = if testing {
+        Some(tempfile::tempdir_in(env::current_exe()?.parent().unwrap())?)
+    } else {
+        None
+    };
+    let local = env::var_os("LOCALAPPDATA")
+        .or_else(|| env::var_os("APPDATA"))
+        .map(PathBuf::from);
+    let base = profile::directory(
+        env::var_os("INDEX_TRANSLATE_HOME").map(PathBuf::from),
+        local,
+    );
+    // During development, an existing production profile is only opened by explicit choice.
+    let mut root = if let Some(dir) = &ephemeral {
+        dir.path().to_owned()
+    } else if env::var_os("INDEX_TRANSLATE_HOME").is_some()
+        || env::args().any(|s| s == "--legacy-profile")
+    {
+        base
+    } else {
+        base.with_file_name("IndexTranslateRustPreview")
+    };
+    if fs::create_dir_all(&root).is_err() && root.ends_with("IndexTranslateRustPreview") {
+        root = env::current_exe()?.with_file_name("IndexTranslateRustPreview");
+        fs::create_dir_all(&root)?;
+    }
+    let prefs = profile::load(&root)?;
+    let catalog: Value = serde_json::from_str(include_str!("../../../src/catalog.json"))?;
+    let mut langs = vec![json!(["auto", "自动检测"])];
+    langs.extend(catalog["languages"].as_array().unwrap().iter().cloned());
+    let engine = Arc::new(Engine::new(Store::open(Some(&root))?)?);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(3)
+        .enable_all()
+        .build()?;
+    let _runtime = runtime.enter();
+    let app = Arc::new(App::new(engine, root, prefs));
+    let w = Desktop::new()?;
+    w.set_languages(strings(langs.iter().map(|v| value(&v[1]).to_owned())));
+    restore(&w, &app.settings, &langs);
+    let tray = Tray::new()?;
+    let weak = w.as_weak();
+    tray.on_restore(move || {
+        if let Some(w) = weak.upgrade() {
+            let _ = w.show();
+            w.window().set_minimized(false);
+        }
+    });
+    tray.on_exit_app(|| {
+        let _ = slint::quit_event_loop();
+    });
+    w.window().on_close_requested(|| {
+        let _ = slint::quit_event_loop();
+        slint::CloseRequestResponse::HideWindow
+    });
+    let weak = w.as_weak();
+    let service = app.clone();
+    w.on_action(move |op| {
+        if let Some(ui) = weak.upgrade() {
+            let command = Command::capture(&ui, op.as_str(), &langs, &service);
+            services::dispatch(service.clone(), &ui, command);
+        }
+    });
+    let weak = w.as_weak();
+    let service = app.clone();
+    w.on_choose(move |i| {
+        if let Some(ui) = weak.upgrade() {
+            let rows = service.rows.lock().unwrap();
+            let row = &rows[i as usize];
+            if ui.get_page() == 2 {
+                ui.set_group_name(value(&row[0]).into());
+                ui.set_term(value(&row[1]).into());
+                ui.set_meaning(value(&row[2]).into());
+            } else {
+                ui.set_review(value(&row["result"]).into());
+                ui.set_preview(pictures::preview(value(&row["meta"]["thumb"])));
+            }
+        }
+    });
+    let weak = w.as_weak();
+    w.on_select_job(move |i| {
+        if let Some(ui) = weak.upgrade() {
+            let id = value(&app.jobs.lock().unwrap()[i as usize]["id"]).to_owned();
+            ui.set_job_id(id.into());
+            ui.set_rows(ModelRc::default());
+            ui.set_selected(-1);
+            ui.set_review("".into());
+            ui.invoke_action("refresh".into());
+        }
+    });
+    #[cfg(windows)]
+    let hotkey = {
+        let weak = w.as_weak();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let token = stop.clone();
+        let thread = std::thread::spawn(move || match platform::Hotkey::register() {
+            Ok(key) => {
+                while !token.is_cancelled() {
+                    if key.pressed() {
+                        let _ = weak.upgrade_in_event_loop(|ui| {
+                            let _ = ui.show();
+                            ui.window().set_minimized(false);
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+            }
+            Err(_) => {
+                let _ =
+                    weak.upgrade_in_event_loop(|ui| ui.set_status("Ctrl+Alt+F9 已被占用".into()));
+            }
+        });
+        (stop, thread)
+    };
+    if !testing && w.get_auto_start() {
+        w.invoke_action("proxy".into())
+    }
+    let smoke = slint::Timer::default();
+    if testing {
+        if live {
+            w.set_model(2);
+            w.set_original("Good morning.".into());
+            w.invoke_action("translate".into());
+        }
+        let step = std::cell::Cell::new(0);
+        let weak = w.as_weak();
+        smoke.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(300),
+            move || {
+                if let Some(ui) = weak.upgrade() {
+                    if live && ui.get_busy() {
+                        return;
+                    }
+                    if live && ui.get_page() == 0 {
+                        if ui.get_translated().is_empty() {
+                            let _ = slint::quit_event_loop();
+                            return;
+                        }
+                        if step.get() == 0 {
+                            step.set(1);
+                            ui.invoke_action("translate".into());
+                            return;
+                        }
+                        println!("Translation {} ({})", ui.get_translated(), ui.get_status());
+                    }
+                    if let Some(folder) = env::var_os("INDEX_TRANSLATE_SMOKE_IMAGES")
+                        && let Ok(frame) = ui.window().take_snapshot()
+                    {
+                        let path =
+                            PathBuf::from(folder).join(format!("native-{}.png", ui.get_page()));
+                        image::save_buffer(
+                            path,
+                            frame.as_bytes(),
+                            frame.width(),
+                            frame.height(),
+                            image::ColorType::Rgba8,
+                        )
+                        .expect("save smoke screenshot");
+                    }
+                    if ui.get_page() == 4 {
+                        let _ = slint::quit_event_loop();
+                        return;
+                    }
+                    ui.set_page(ui.get_page() + 1);
+                    ui.set_dark(ui.get_page() % 2 == 0);
+                    ui.set_english(ui.get_page() > 2);
+                    ui.invoke_action("refresh".into());
+                }
+            },
+        );
+    }
+    let result = w.run();
+    #[cfg(windows)]
+    {
+        hotkey.0.cancel();
+        let _ = hotkey.1.join();
+    }
+    result?;
+    if live && (w.get_translated().is_empty() || !w.get_status().contains("Cache")) {
+        return Err(format!("Live translation/cache check failed: {}", w.get_status()).into());
+    }
+    Ok(())
+}

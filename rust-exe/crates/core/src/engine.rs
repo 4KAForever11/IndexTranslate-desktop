@@ -1,17 +1,18 @@
 use crate::{
-    prompt::{Request, LONG, MODELS},
-    store::{cache_key, Store},
+    prompt::{LONG, MODELS, Request},
+    store::{Store, cache_key},
 };
 use futures_util::TryStreamExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+use std::sync::Arc;
 use std::{collections::HashMap, sync::Mutex, time::Duration};
-use tauri::{ipc::Channel, State};
 use tokio::{
     io::AsyncBufReadExt,
     sync::Semaphore,
-    time::{sleep, sleep_until, timeout_at, Instant},
+    time::{Instant, sleep, sleep_until, timeout_at},
 };
 use tokio_util::{io::StreamReader, sync::CancellationToken};
+pub mod proxy;
 
 #[cfg(test)]
 mod tests;
@@ -86,10 +87,11 @@ async fn before_first<T>(
 }
 
 fn candidates(req: &Request) -> Vec<&str> {
-    if req.fallback && !req.custom {
-        if let Some(i) = MODELS[..2].iter().position(|m| *m == req.model) {
-            return MODELS[i..3].to_vec();
-        }
+    if req.fallback
+        && !req.custom
+        && let Some(i) = MODELS[..2].iter().position(|m| *m == req.model)
+    {
+        return MODELS[i..3].to_vec();
     }
     vec![&req.model]
 }
@@ -227,10 +229,10 @@ impl Engine {
         let chain = candidates(req);
         let key = (req.cache && req.capacity > 0 && req.image.is_empty())
             .then(|| cache_key(req, &base, &terms));
-        if let Some(k) = &key {
-            if let Ok(Some((text, model))) = self.store.lock().unwrap().lookup(k, req.days) {
-                return Ok(json!({"text":text,"model":model,"cached":true,"terms":terms}));
-            }
+        if let Some(k) = &key
+            && let Ok(Some((text, model))) = self.store.lock().unwrap().lookup(k, req.days)
+        {
+            return Ok(json!({"text":text,"model":model,"cached":true,"terms":terms}));
         }
         let mut last = "当前模型处于限流冷却中，请稍后重试".to_owned();
         for (i, &model) in chain.iter().enumerate() {
@@ -316,8 +318,7 @@ impl Engine {
     }
 }
 
-#[tauri::command]
-pub async fn fetch_image(url: String) -> Result<tauri::ipc::Response, String> {
+pub async fn fetch_image(url: String) -> Result<Vec<u8>, String> {
     let url = reqwest::Url::parse(url.trim()).map_err(|_| "无效的图片网址")?;
     if !matches!(url.scheme(), "http" | "https")
         || url.password().is_some()
@@ -344,16 +345,16 @@ pub async fn fetch_image(url: String) -> Result<tauri::ipc::Response, String> {
         }
         data.extend_from_slice(&chunk);
     }
-    Ok(tauri::ipc::Response::new(data))
+    Ok(data)
 }
 
-#[tauri::command]
 pub async fn translate(
-    state: State<'_, Engine>,
+    state: &Arc<Engine>,
     id: String,
     request: Request,
-    events: Channel<Value>,
+    events: impl Fn(Value) -> bool,
 ) -> Result<Value, String> {
+    let start = Instant::now();
     let token = CancellationToken::new();
     {
         let mut tasks = state.tasks.lock().unwrap();
@@ -362,16 +363,27 @@ pub async fn translate(
         }
         tasks.insert(id.clone(), token.clone());
     }
-    let result = tokio::select! {
+    let mut result = tokio::select! {
     biased;
     _=token.cancelled()=>Err("已停止".into()),
-    v=state.execute(&request,|data|{if events.send(data).is_err(){token.cancel()}})=>v
+    v=state.execute(&request,|data|{if !events(data){token.cancel()}})=>v
     };
     state.tasks.lock().unwrap().remove(&id);
+    if id != "probe"
+        && let Ok(ref mut answer) = result
+        && crate::history::record(
+            &mut state.store.lock().unwrap(),
+            &request,
+            answer,
+            start.elapsed().as_millis() as i64,
+        )
+        .is_err()
+    {
+        answer["historyError"] = json!(true);
+    }
     result
 }
-#[tauri::command]
-pub fn cancel(state: State<'_, Engine>, id: String) {
+pub fn cancel(state: &Arc<Engine>, id: String) {
     if let Some(token) = state.tasks.lock().unwrap().get(&id) {
         token.cancel()
     }
