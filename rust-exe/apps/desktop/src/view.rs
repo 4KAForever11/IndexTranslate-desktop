@@ -54,6 +54,7 @@ slint::slint! {
         border-width: active ? 1px : 0px;
         border-color: active ? active-color : transparent;
         background: !enabled ? transparent : active ? Theme.accent-soft : ta.has-hover ? Theme.hover : transparent;
+        animate background { duration: 105ms; }
         VecIcon {
             x: 7px; y: 7px;
             cmds: root.cmds;
@@ -79,6 +80,7 @@ slint::slint! {
         border-width: 1px;
         border-color: active ? Theme.accent-solid : Theme.border-strong;
         background: active ? Theme.accent-solid : ta.has-hover ? Theme.hover : Theme.card-bg;
+        animate background, border-color { duration: 115ms; }
         HorizontalLayout {
             padding-left: 12px;
             padding-right: 12px;
@@ -108,6 +110,51 @@ slint::slint! {
         }
     }
 
+    component HotkeyField inherits Rectangle {
+        in property <bool> enabled: true;
+        in property <int> slot;
+        in property <string> value;
+        in property <bool> english;
+        in-out property <int> recording;
+        callback capture(string, string);
+        private property <bool> listening: recording == slot && enabled;
+        changed listening => { if self.listening { keys.focus(); } }
+        width: 170px; height: 34px;
+        border-radius: 5px;
+        border-width: 1px;
+        border-color: listening ? Theme.accent : Theme.border-strong;
+        background: listening ? Theme.accent-soft : hover.has-hover && enabled ? Theme.hover : Theme.card-bg;
+        animate background, border-color { duration: 110ms; }
+        Text {
+            text: root.listening ? (root.english ? "Press shortcut..." : "请按组合键…") : root.value;
+            horizontal-alignment: center; vertical-alignment: center;
+            font-size: 12px;
+            color: !root.enabled ? Theme.muted : root.listening ? Theme.accent : Theme.text;
+            overflow: elide;
+        }
+        keys := FocusScope {
+            enabled: root.enabled;
+            changed has-focus => {
+                if !self.has-focus && root.listening { root.recording = 0; }
+            }
+            key-pressed(e) => {
+                if !root.listening {
+                    if e.text == Key.Return || e.text == " " { root.recording = root.slot; return accept; }
+                    return reject;
+                }
+                if e.text == Key.Escape { root.recording = 0; return accept; }
+                root.capture(e.text, (e.modifiers.control ? "Ctrl+" : "") + (e.modifiers.alt ? "Alt+" : "") +
+                    (e.modifiers.shift ? "Shift+" : "") + (e.modifiers.meta ? "Win+" : ""));
+                return accept;
+            }
+        }
+        hover := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: pointer;
+            clicked => { keys.focus(); root.recording = root.slot; }
+        }
+    }
+
     component FluentSwitch inherits Rectangle {
         in-out property <bool> checked;
         in property <string> label: "";
@@ -125,6 +172,7 @@ slint::slint! {
                 border-width: root.checked ? 0px : 1px;
                 border-color: Theme.border-strong;
                 background: !root.enabled ? Theme.border : root.checked ? Theme.accent-solid : Theme.card-alt;
+                animate background { duration: 130ms; }
                 Rectangle {
                     x: root.checked ? 22px : 3px;
                     y: 3px;
@@ -132,7 +180,7 @@ slint::slint! {
                     height: 14px;
                     border-radius: 7px;
                     background: root.checked ? #ffffff : Theme.muted;
-                    animate x { duration: 120ms; }
+                    animate x, background { duration: 145ms; easing: ease-out; }
                 }
             }
             if root.label != "" : Text {
@@ -160,9 +208,11 @@ slint::slint! {
         height: 36px;
         border-radius: 6px;
         background: active ? Theme.active-nav : ta.has-hover ? Theme.hover : transparent;
-        if active : Rectangle {
-            x: 2px; y: 9px;
-            width: 3px; height: 18px;
+        animate background { duration: 140ms; easing: ease-out; }
+        Rectangle {
+            x: 2px; y: (parent.height - self.height) / 2;
+            width: 3px; height: root.active ? 18px : 0px;
+            animate height { duration: 160ms; easing: ease-out; }
             border-radius: 1.5px;
             background: Theme.accent-solid;
         }
@@ -320,7 +370,6 @@ slint::slint! {
         // Updates & WebDAV
         in-out property <bool> checking;
         in-out property <bool> auto-update;
-        in-out property <int> update-source;
         in-out property <bool> available;
         in-out property <bool> syncing;
         in-out property <int> pending;
@@ -352,6 +401,10 @@ slint::slint! {
         in-out property <bool> replace-enabled: true;
         in-out property <string> show-hotkey: "Ctrl+Alt+F9";
         in-out property <string> hotkey-status;
+        in-out property <int> hotkey-slot;
+        callback capture-key(string, string);
+        private property <bool> entering;
+        Timer { running: root.entering; interval: 16ms; triggered => { root.entering = false; } }
 
         // Extensions manager
         in-out property <[string]> ext-rows;
@@ -433,6 +486,8 @@ slint::slint! {
         background: Theme.window-bg;
 
         function navigate(i: int) {
+            root.hotkey-slot = 0;
+            root.entering = true;
             root.pdf-mode = i == 7;
             root.page = i == 7 ? 3 : i;
             root.comparison = i == 7;
@@ -554,6 +609,13 @@ slint::slint! {
                 // ===================== MAIN CONTENT AREA =====================
                 VerticalLayout {
                     padding: 18px;
+                    opacity: 0.65;
+                    states [
+                        showing when !root.entering : {
+                            opacity: 1;
+                            in { animate opacity { duration: 160ms; easing: ease-out; } }
+                        }
+                    ]
                     spacing: 12px;
 
                     // ===================== PAGE 6: ABOUT & SYNC =====================
@@ -586,7 +648,6 @@ slint::slint! {
                                         spacing: 8px;
                                         Button { text: root.tr("官方 GitHub 仓库", "GitHub Repo"); primary: true; clicked => { root.action("project"); } }
                                         Button { text: root.tr("下载与发行版", "Releases"); clicked => { root.action("releases"); } }
-                                        Button { text: root.tr("Gitee 镜像", "Gitee Mirror"); clicked => { root.action("gitee"); } }
                                         Button { text: root.tr("服务主页", "Service Home"); clicked => { root.action("service-home"); } }
                                         Rectangle { horizontal-stretch: 1; }
                                     }
@@ -627,8 +688,7 @@ slint::slint! {
                                     HorizontalLayout {
                                         spacing: 12px;
                                         FluentSwitch { label: root.tr("启动后自动检查", "Check on startup"); checked <=> root.auto-update; toggled => { root.maintain("auto"); } }
-                                        Text { text: root.tr("更新源", "Source"); font-size: 12px; color: Theme.muted; vertical-alignment: center; }
-                                        ComboBox { model: [root.tr("自动 (GitHub/Gitee)", "Auto"), "GitHub", "Gitee"]; current-index <=> root.update-source; width: 175px; }
+                                        Text { text: "GitHub · Rust"; font-size: 12px; color: Theme.muted; vertical-alignment: center; }
                                         Button { text: root.tr("检查更新", "Check updates"); enabled: !root.checking; clicked => { root.maintain("check"); } }
                                         if root.available : Button { primary: true; text: root.tr("下载并重启", "Install & restart"); enabled: !root.checking && !root.busy && !root.syncing && !root.recording; clicked => { root.maintain("upgrade"); } }
                                         Rectangle { horizontal-stretch: 1; }
@@ -1303,27 +1363,43 @@ slint::slint! {
                                     SettingRow {
                                         title: root.tr("框选截屏快捷键", "Snip OCR Hotkey");
                                         subtitle: root.tr("任意窗口按下即可框选屏幕区域进行 OCR 翻译", "Global shortcut for screen snip translation");
-                                        LineEdit { text <=> root.shot-hotkey; placeholder-text: "Ctrl+Alt+F6"; width: 150px; }
+                                        HotkeyField {
+                                            slot: 1; value: root.shot-hotkey;
+                                            recording <=> root.hotkey-slot; english: root.english;
+                                            capture(k, m) => { root.capture-key(k, m); }
+                                        }
                                     }
                                     Divider {}
                                     SettingRow {
                                         title: root.tr("全局划词翻译", "Selection Translate Hotkey");
                                         subtitle: root.tr("选中文字后按下快捷键即可弹出浮窗翻译", "Translate selected text in any app");
                                         FluentSwitch { checked <=> root.popup-enabled; }
-                                        LineEdit { text <=> root.popup-hotkey; placeholder-text: "Ctrl+Alt+F7"; width: 150px; enabled: root.popup-enabled; }
+                                        HotkeyField {
+                                            slot: 2; value: root.popup-hotkey; enabled: root.popup-enabled;
+                                            recording <=> root.hotkey-slot; english: root.english;
+                                            capture(k, m) => { root.capture-key(k, m); }
+                                        }
                                     }
                                     Divider {}
                                     SettingRow {
                                         title: root.tr("输入框原地替换", "In-Place Replace Hotkey");
                                         subtitle: root.tr("翻译选中文字并直接写回当前输入框", "Replace selected text with translation");
                                         FluentSwitch { checked <=> root.replace-enabled; }
-                                        LineEdit { text <=> root.replace-hotkey; placeholder-text: "Ctrl+Alt+F8"; width: 150px; enabled: root.replace-enabled; }
+                                        HotkeyField {
+                                            slot: 3; value: root.replace-hotkey; enabled: root.replace-enabled;
+                                            recording <=> root.hotkey-slot; english: root.english;
+                                            capture(k, m) => { root.capture-key(k, m); }
+                                        }
                                     }
                                     Divider {}
                                     SettingRow {
                                         title: root.tr("唤起主窗口快捷键", "Show Main Window Hotkey");
                                         subtitle: root.hotkey-status == "" ? root.tr("从后台或托盘一键唤起主界面", "Bring main window to front") : root.hotkey-status;
-                                        LineEdit { text <=> root.show-hotkey; placeholder-text: "Ctrl+Alt+F9"; width: 150px; }
+                                        HotkeyField {
+                                            slot: 4; value: root.show-hotkey;
+                                            recording <=> root.hotkey-slot; english: root.english;
+                                            capture(k, m) => { root.capture-key(k, m); }
+                                        }
                                         Button { text: root.tr("应用快捷键", "Apply"); primary: true; clicked => { root.action("apply-hotkeys"); } }
                                     }
                                 }

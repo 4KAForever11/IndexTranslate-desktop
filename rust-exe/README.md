@@ -1,17 +1,17 @@
-# IndexTranslate Desktop 开发预览版
+# IndexTranslate Rust 1.0.0
 
-`rust-rewrite` 分支已推进到总方案阶段 6～7 的开发验证。两个 Windows 桌面入口共用 Rust 翻译引擎、SQLite 数据层、批量任务队列和 Axum 代理，默认各用独立数据目录。仓库根目录仍保留 Python 2.x。
+[下载 Slint 原生正式版](https://github.com/4KAForever11/IndexTranslate-desktop/releases/tag/rust-v1.0.0)。Tauri 兼容版仍用于开发验证。两个 Windows 桌面入口共用 Rust 翻译引擎、SQLite 数据层、批量任务队列和 Axum 代理，默认各用独立数据目录。仓库根目录仍保留 Python 2.x。
 
 | 入口 | 适合验证 | 可执行文件 |
 | --- | --- | --- |
 | Slint 原生版 | 翻译、历史、基础术语管理、设置、批量文档和图片、本地代理、托盘和热键、OCR、PDF、系统字幕 | `target/debug/index-native.exe` |
 | Tauri 2 + Vue 3 兼容版 | 扩展术语操作、图片校对回填、PDF 文本提取和双语导出、代理配置 | `src-tauri/target/release/index-translate-desktop.exe` |
 
-## 本地体验包
+## Windows 便携包
 
-运行 `pwsh -File preview.ps1` 构建原生 Windows x64 单文件、绿色 ZIP 和 SHA-256 校验文件。脚本解压 ZIP 后在临时配置中验证八页截图。详见 [体验说明](PREVIEW.md)。手动 Windows CI 只生成构建附件。
+运行 `pwsh -File preview.ps1` 构建原生 Windows x64 单文件、绿色 ZIP 和 SHA-256 校验文件。脚本解压 ZIP 后在临时配置中验证八页截图。详见 [使用说明](PREVIEW.md)。手动 Windows CI 只生成构建附件。
 
-原生更新复用 2.x 的 latest.json 和 latest-gitee.json 格式。发布时需要为 3.x 版本提供 `IndexTranslate-native-{version}-win64.exe`、真实大小及 SHA-256，tag 使用 v 加完整版本。相同版本重发需同步更新 update.rs 中的 BUILD 和清单 build_id。新进程启动失败时辅助进程尝试恢复旧文件。正式发布前还需核对代码签名、干净 Windows 环境、安装卸载、真实 WebDAV 厂商及多设备测试。暂未生成安装器。
+Rust 使用独立的 `rust-rewrite/updates/native.json` 和 `rust-v{version}` 标签。发布时上传 `IndexTranslate-native-{version}-win64.exe`，写入真实大小、SHA-256 和 GitHub 发行地址。相同版本重发需同步更新 update.rs 中的 BUILD 和清单 build_id。新进程启动失败时辅助进程尝试恢复旧文件。
 
 ## 启动原生版
 

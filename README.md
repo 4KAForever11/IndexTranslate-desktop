@@ -1,5 +1,9 @@
 # IndexTranslate desktop
 
+**Rust 原生正式版 1.0.0** · [Windows x64 便携包](https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/rust-v1.0.0/IndexTranslate-native-1.0.0-win64.zip) · [发行说明](https://github.com/4KAForever11/IndexTranslate-desktop/releases/tag/rust-v1.0.0) · [原生版开发文档](rust-exe/README.md)
+
+下载 ZIP 后解压并运行 `index-native.exe`。Rust 版使用独立的版本号、数据目录和 GitHub 更新通道。下文的 2.x 下载、更新与 Python 打包说明适用于[旧版](https://github.com/4KAForever11/IndexTranslate-desktop/tree/main)。
+
 > [!IMPORTANT]
 > 目前 Index-Translate 免费公网 API 响应恢复速度，如遇到免费公网 API 响应恢复速度异常缓慢，可在设置里填写备用端点，在翻译页直接选择硅基流动的免费文本模型 `tencent/Hunyuan-MT-7B`、其他适用模型或本地模型。参见[备用模型配置](#备用模型配置)和[本地部署 Index-Translate](#本地部署-index-translate)。
 

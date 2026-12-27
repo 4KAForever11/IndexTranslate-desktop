@@ -1,0 +1,13 @@
+{
+  "app": "IndexTranslate-native",
+  "version": "1.0.0",
+  "build_id": 0,
+  "assets": [
+    {
+      "name": "IndexTranslate-native-1.0.0-win64.exe",
+      "url": "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/rust-v1.0.0/IndexTranslate-native-1.0.0-win64.exe",
+      "size": 32248832,
+      "sha256": "b9fb6fed46842b54dd941dbdef2b1d43acfce1e2ee1c2f17e4fa6ffff73aedf8"
+    }
+  ]
+}

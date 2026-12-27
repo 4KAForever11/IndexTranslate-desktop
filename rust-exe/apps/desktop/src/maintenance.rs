@@ -161,11 +161,6 @@ pub fn bind(w: &Desktop, app: Arc<App>, langs: Arc<Vec<serde_json::Value>>) {
     let p = &app.settings;
     w.set_version(update::VERSION.into());
     w.set_auto_update(p["native_updates"] != false);
-    w.set_update_source(match p["native_update_source"].as_str() {
-        Some("github") => 1,
-        Some("gitee") => 2,
-        _ => 0,
-    });
     w.set_dav(value(&p["native_dav"]).into());
     w.set_user(value(&p["native_user"]).into());
     if let Ok(bytes) = serde_json::from_value::<Vec<u8>>(p["native_password"].clone())
@@ -187,11 +182,6 @@ pub fn bind(w: &Desktop, app: Arc<App>, langs: Arc<Vec<serde_json::Value>>) {
         let weak = ui.as_weak();
         let op = op.to_string();
         let auto = ui.get_auto_update();
-        let source = match ui.get_update_source() {
-            1 => "github",
-            2 => "gitee",
-            _ => "auto",
-        };
         if op == "reset-settings" {
             if rfd::MessageDialog::new()
                 .set_title("IndexTranslate")
@@ -214,28 +204,24 @@ pub fn bind(w: &Desktop, app: Arc<App>, langs: Arc<Vec<serde_json::Value>>) {
             ui.set_dav("".into());
             ui.set_user("".into());
             ui.set_password("".into());
-            ui.set_update_source(0);
             ui.set_auto_update(true);
-            ui.set_status("已恢复默认设置 / Settings reset".into());
+            drop(_guard);
+            ui.invoke_action("apply-hotkeys".into());
+            if ui.get_status_kind() == 0 {
+                ui.set_status("已恢复默认设置 / Settings reset".into());
+            }
             return;
         }
         if matches!(op.as_str(), "check" | "upgrade" | "auto") {
             if op == "auto" {
                 let _guard = app.save.lock().unwrap();
-                if let Err(e) = profile::save(
-                    &app.root,
-                    &json!({"native_updates": auto, "native_update_source": source}),
-                ) {
+                if let Err(e) = profile::save(&app.root, &json!({"native_updates": auto})) {
                     ui.set_update_info(e.to_string().into())
                 }
                 return;
             }
             if ui.get_checking() {
                 return;
-            }
-            {
-                let _guard = app.save.lock().unwrap();
-                let _ = profile::save(&app.root, &json!({"native_update_source": source}));
             }
             ui.set_checking(true);
             ui.set_update_info("处理中 / Working…".into());
@@ -250,7 +236,7 @@ pub fn bind(w: &Desktop, app: Arc<App>, langs: Arc<Vec<serde_json::Value>>) {
                         .and_then(update::install)
                         .map(|_| None)
                 } else {
-                    update::check_from(source)
+                    update::check()
                 };
                 let result = res.map_err(|e| e.to_string());
                 let _ = weak.upgrade_in_event_loop(move |w| {

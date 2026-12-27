@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
+[target.'cfg(windows)'.build-dependencies]
+tauri-winres = "0.3.7"
+
 [dependencies]
 index-core = { path = "../../crates/core" }
 index-parsers = { path = "../../crates/parsers" }

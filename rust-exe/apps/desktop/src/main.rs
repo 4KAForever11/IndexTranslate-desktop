@@ -2,6 +2,8 @@
 #![recursion_limit = "256"]
 mod captions;
 mod extensions;
+#[cfg(windows)]
+mod hotkeys;
 mod maintenance;
 mod pdf;
 mod pictures;
@@ -68,7 +70,11 @@ fn restore(w: &Desktop, p: &Value, langs: &[Value]) {
     w.set_pin(p["always_on_top"] == true);
     w.set_capture_target(if p["capture_target"] == "main" { 1 } else { 0 });
     w.set_temperature(
-        format!("{:.1}", p["temperature"].as_f64().unwrap_or(0.0).clamp(0.0, 2.0)).into(),
+        format!(
+            "{:.1}",
+            p["temperature"].as_f64().unwrap_or(0.0).clamp(0.0, 2.0)
+        )
+        .into(),
     );
     w.set_src(lang("source_lang", 0));
     w.set_dst(lang("target_lang", 1));
@@ -97,7 +103,11 @@ fn restore(w: &Desktop, p: &Value, langs: &[Value]) {
             .clamp(1, 32) as i32,
     );
     w.set_proxy_qps(
-        format!("{:.1}", p["proxy_qps"].as_f64().unwrap_or(3.0).clamp(0.0, 30.0)).into(),
+        format!(
+            "{:.1}",
+            p["proxy_qps"].as_f64().unwrap_or(3.0).clamp(0.0, 30.0)
+        )
+        .into(),
     );
     w.set_proxy_cache(p["proxy_cache"] != false);
     w.set_proxy_cache_size(
@@ -109,16 +119,14 @@ fn restore(w: &Desktop, p: &Value, langs: &[Value]) {
     w.set_proxy_glossary(p["proxy_inject_glossary"] != false);
     w.set_proxy_fallback(p["proxy_fallback"] != false);
     w.set_parallel(p["batch_concurrency"].as_i64().unwrap_or(1).clamp(1, 3) as i32);
-    w.set_rate_concurrency(
-        p["rate_max_concurrency"]
-            .as_i64()
-            .unwrap_or(3)
-            .clamp(1, 8) as i32,
-    );
+    w.set_rate_concurrency(p["rate_max_concurrency"].as_i64().unwrap_or(3).clamp(1, 8) as i32);
     w.set_rate_interval(
         format!(
             "{:.2}",
-            p["rate_min_interval"].as_f64().unwrap_or(0.25).clamp(0.0, 3.0)
+            p["rate_min_interval"]
+                .as_f64()
+                .unwrap_or(0.25)
+                .clamp(0.0, 3.0)
         )
         .into(),
     );
@@ -322,9 +330,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Dynamic hotkey channel
     #[cfg(windows)]
-    let (hk_tx, hk_rx) = std::sync::mpsc::channel::<HotkeyConfig>();
+    let (hk_tx, hk_rx) = std::sync::mpsc::channel::<hotkeys::Request>();
     #[cfg(windows)]
-    let _ = hk_tx.send(HotkeyConfig::from_ui(&w));
+    hotkeys::bind(&w);
 
     let tray = Tray::new()?;
     let weak = w.as_weak();
@@ -469,23 +477,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             }
             #[cfg(windows)]
-            if op == "apply-hotkeys" {
-                let cfg = HotkeyConfig::from_ui(&ui);
-                let _guard = service.save.lock().unwrap();
-                let _ = profile::save(
-                    &service.root,
-                    &json!({
-                        "shot_hotkey": cfg.shot,
-                        "popup_hotkey": cfg.popup,
-                        "popup_enabled": cfg.popup_enabled,
-                        "replace_hotkey": cfg.replace,
-                        "replace_enabled": cfg.replace_enabled,
-                        "show_hotkey": cfg.show,
-                    }),
-                );
-                let _ = hk_sender.send(cfg);
-                ui.set_status("已应用快捷键 / Hotkeys applied".into());
-                return;
+            if matches!(op.as_str(), "apply-hotkeys" | "save") {
+                let applied = hotkeys::submit(&ui, &hk_sender);
+                if !applied || op == "apply-hotkeys" { return; }
             }
             if matches!(op.as_str(), "copy" | "copy-history" | "copy-proxy-url" | "paste") {
                 #[cfg(windows)]
@@ -529,14 +523,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return;
             }
-            if matches!(op.as_str(), "project" | "data-dir" | "releases" | "gitee" | "service-home") {
+            if matches!(op.as_str(), "project" | "data-dir" | "releases" | "service-home") {
                 let mut cmd = std::process::Command::new("explorer.exe");
                 match op.as_str() {
-                    "project" => cmd.arg("https://github.com/4KAForever11/IndexTranslate-desktop"),
+                    "project" => cmd.arg("https://github.com/4KAForever11/IndexTranslate-desktop/tree/rust-rewrite"),
                     "releases" => {
-                        cmd.arg("https://github.com/4KAForever11/IndexTranslate-desktop/releases")
+                        cmd.arg(concat!("https://github.com/4KAForever11/IndexTranslate-desktop/releases/tag/rust-v", env!("CARGO_PKG_VERSION")))
                     }
-                    "gitee" => cmd.arg("https://gitee.com/Oceanforever11/IndexTranslate-desktop"),
                     "service-home" => cmd.arg("https://index-translate.bilibili.com"),
                     _ => cmd.arg(&service.root),
                 };
@@ -601,10 +594,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 service.engine.store.lock().unwrap().shrink_memory();
                 return;
             }
-            #[cfg(windows)]
-            if op == "save" {
-                let _ = hk_sender.send(HotkeyConfig::from_ui(&ui));
-            }
             let command = Command::capture(&ui, op.as_str(), &langs, &service);
             services::dispatch(service.clone(), &ui, command);
         }
@@ -655,49 +644,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = w.as_weak();
         let stop = tokio_util::sync::CancellationToken::new();
         let token = stop.clone();
+        let mut current = HotkeyConfig::from_ui(&w);
+        let service = shutdown.clone();
         let thread = std::thread::spawn(move || {
             let signal = platform::signal(false).ok();
             let mut keys: Vec<platform::Hotkey> = Vec::new();
-            let apply_cfg = |cfg: HotkeyConfig, keys: &mut Vec<platform::Hotkey>| {
-                keys.clear();
-                let mut report = Vec::new();
-                let specs = [
-                    (1, "框选", true, cfg.shot),
-                    (2, "划词", cfg.popup_enabled, cfg.popup),
-                    (3, "替换", cfg.replace_enabled, cfg.replace),
-                    (4, "唤起", true, cfg.show),
-                ];
-                for (id, label, enabled, spec) in specs {
-                    if !enabled || spec.trim().is_empty() {
-                        continue;
-                    }
-                    match platform::parse_hotkey(&spec) {
-                        Ok((mods, vk, canonical)) => {
-                            match platform::Hotkey::bind_custom(id, mods, vk) {
-                                Ok(k) => {
-                                    keys.push(k);
-                                    report.push(format!("{label}:{canonical}"));
-                                }
-                                Err(_) => report.push(format!("{label}:{canonical}(已占用)")),
-                            }
-                        }
-                        Err(e) => report.push(format!("{label}:无效({e})")),
-                    }
-                }
-                let text = report.join("  ");
-                let _ = weak.upgrade_in_event_loop(move |w| w.set_hotkey_status(text.into()));
-            };
+            let report = current.register(&mut keys).unwrap_or_else(|e| e);
+            let _ = weak.upgrade_in_event_loop(move |w| w.set_hotkey_status(report.into()));
             while !token.is_cancelled() {
-                while let Ok(cfg) = hk_rx.try_recv() {
-                    apply_cfg(cfg, &mut keys);
+                while let Ok((cfg, reply)) = hk_rx.try_recv() {
+                    let result = cfg.apply(&current, &mut keys, &service);
+                    if result.is_ok() {
+                        current = cfg;
+                    }
+                    let _ = reply.send(result);
                 }
-                let key = if signal.as_ref().is_some_and(|s| s.raised()) {
+                let external = signal.as_ref().is_some_and(|s| s.raised());
+                let key = if external {
                     Some(4)
                 } else {
                     platform::Hotkey::pressed()
                 };
                 if let Some(k) = key {
+                    let chord = current.chord(k);
                     let _ = weak.upgrade_in_event_loop(move |w| {
+                        // Windows consumes registered combinations before Slint receives them.
+                        if !external
+                            && w.get_hotkey_slot() != 0
+                            && w.get_page() == 4
+                            && w.window().is_visible()
+                            && let Some(name) = chord
+                        {
+                            hotkeys::set(&w, name);
+                            return;
+                        }
                         if k == 4 {
                             let _ = w.show();
                             w.window().set_minimized(false);
@@ -728,6 +708,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             w.invoke_action("translate".into());
         }
         let step = std::cell::Cell::new(0);
+        let smoke_root = shutdown.root.clone();
         let weak = w.as_weak();
         smoke.start(
             slint::TimerMode::Repeated,
@@ -748,6 +729,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             return;
                         }
                         println!("Translation {} ({})", ui.get_translated(), ui.get_status());
+                    }
+                    if ui.get_page() == 4 && !live {
+                        if step.get() == 0 {
+                            ui.set_hotkey_slot(4);
+                            step.set(1);
+                            return;
+                        }
+                        hotkeys::smoke(&ui, &smoke_root);
                     }
                     if let Some(folder) = env::var_os("INDEX_TRANSLATE_SMOKE_IMAGES")
                         && let Ok(frame) = ui.window().take_snapshot()

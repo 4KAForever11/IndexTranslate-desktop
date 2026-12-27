@@ -1617,7 +1617,7 @@ dependencies = [
 
 [[package]]
 name = "index-core"
-version = "3.0.0-alpha.1"
+version = "1.0.0"
 dependencies = [
  "axum",
  "base64 0.22.1",

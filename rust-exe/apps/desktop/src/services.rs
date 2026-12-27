@@ -204,13 +204,7 @@ impl Command {
                 "proxy_fallback": w.get_proxy_fallback(),
                 "native_proxy_backup": w.get_use_backup(),
                 "fallback_api_base": request.endpoint,
-                "fallback_model": w.get_custom().to_string(),
-                "shot_hotkey": w.get_shot_hotkey().trim().to_string(),
-                "popup_hotkey": w.get_popup_hotkey().trim().to_string(),
-                "popup_enabled": w.get_popup_enabled(),
-                "replace_hotkey": w.get_replace_hotkey().trim().to_string(),
-                "replace_enabled": w.get_replace_enabled(),
-                "show_hotkey": w.get_show_hotkey().trim().to_string()
+                "fallback_model": w.get_custom().to_string()
             })
         } else {
             Value::Null

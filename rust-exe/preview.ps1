@@ -5,9 +5,12 @@ try {
     if ($LASTEXITCODE) { throw 'Native build failed' }
     $meta = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
     $version = ($meta.packages | Where-Object name -eq 'index-native').version
-    $name = "IndexTranslate-native-$version-win64-preview6"
+    $name = "IndexTranslate-native-$version-win64"
     $dir = New-Item -ItemType Directory -Force -Path "build/$name"
     Copy-Item "$($meta.target_directory)/release/index-native.exe" "$dir/index-native.exe"
+    Copy-Item "$dir/index-native.exe" "build/$name.exe"
+    $exeHash = (Get-FileHash "$dir/index-native.exe").Hash
+    "$exeHash  $name.exe" | Set-Content -Encoding ascii "build/$name.exe.sha256"
     Copy-Item PREVIEW.md "$dir/README.md"
     $zip = "$dir.zip"
     Compress-Archive -LiteralPath "$dir/index-native.exe","$dir/README.md" -DestinationPath $zip -Force

@@ -14,11 +14,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BUILD: u64 = 0;
 const GH: &str = "https://github.com/4KAForever11/IndexTranslate-desktop/releases/download";
-const GT: &str = "https://gitee.com/Oceanforever11/IndexTranslate-desktop/releases/download";
-const SOURCES: [&str; 2] = [
-    "https://raw.githubusercontent.com/4KAForever11/IndexTranslate-desktop/main/updates/latest.json",
-    "https://gitee.com/Oceanforever11/IndexTranslate-desktop/raw/main/updates/latest-gitee.json",
-];
+const SOURCE: &str = "https://raw.githubusercontent.com/4KAForever11/IndexTranslate-desktop/rust-rewrite/updates/native.json";
 #[derive(Clone, Debug)]
 pub struct Release {
     pub title: String,
@@ -27,17 +23,17 @@ pub struct Release {
     hash: String,
 }
 fn parse(v: &Value, base: &str) -> Result<Option<Release>> {
-    if v["app"] != "IndexTranslate-desktop" {
+    if v["app"] != "IndexTranslate-native" {
         return Err("清单应用不匹配".into());
     }
     let version = Version::parse(v["version"].as_str().ok_or("缺少版本")?)?;
     let build = v["build_id"].as_u64().unwrap_or(0);
     let cmp = version.cmp_precedence(&Version::parse(VERSION)?);
-    if version.major != 3 || cmp.is_lt() || (cmp.is_eq() && !build.cmp(&BUILD).is_gt()) {
+    if !version.pre.is_empty() || cmp.is_lt() || (cmp.is_eq() && !build.cmp(&BUILD).is_gt()) {
         return Ok(None);
     }
     let name = format!("IndexTranslate-native-{version}-win64.exe");
-    let url = format!("{base}/v{version}/{name}");
+    let url = format!("{base}/rust-v{version}/{name}");
     let a = v["assets"]
         .as_array()
         .and_then(|a| a.iter().find(|a| a["name"] == name && a["url"] == url))
@@ -58,29 +54,14 @@ fn parse(v: &Value, base: &str) -> Result<Option<Release>> {
         hash,
     }))
 }
-pub fn check_from(source: &str) -> Result<Option<Release>> {
+pub fn check() -> Result<Option<Release>> {
     let client = Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()?;
-    let pairs: Vec<(&str, &str)> = match source {
-        "github" => vec![(SOURCES[0], GH)],
-        "gitee" => vec![(SOURCES[1], GT)],
-        _ => vec![(SOURCES[0], GH), (SOURCES[1], GT)],
-    };
-    let mut errors = vec![];
-    for (url, base) in pairs {
-        let get = || -> Result<_> {
-            let res = client.get(url).send()?.error_for_status()?;
-            parse(&serde_json::from_reader(res.take(512 * 1024))?, base)
-        };
-        match get() {
-            Ok(v) => return Ok(v),
-            Err(e) => errors.push(e.to_string()),
-        }
-    }
-    Err(format!("检查失败 / Update failed · {}", errors.join(" / ")).into())
+    let res = client.get(SOURCE).send()?.error_for_status()?;
+    parse(&serde_json::from_reader(res.take(512 * 1024))?, GH)
 }
 fn copy_verified(mut r: impl Read, mut out: impl Write, size: u64, hash: &str) -> Result<()> {
     let mut digest = Sha256::new();
@@ -219,14 +200,18 @@ mod tests {
     use super::*;
     #[test]
     fn manifest_policy() {
-        let mut v = serde_json::json!({"app":"IndexTranslate-desktop","version":"2.7.4","assets":[{"size":123,"sha256":"a".repeat(64)}]});
+        let mut v = serde_json::json!({"app":"IndexTranslate-native","version":"0.9.0","assets":[{"size":123,"sha256":"a".repeat(64)}]});
         assert!(parse(&v, GH).unwrap().is_none());
         v["version"] = VERSION.into();
+        assert!(parse(&v, GH).unwrap().is_none());
+        v["app"] = "IndexTranslate-desktop".into();
+        assert!(parse(&v, GH).is_err());
+        v["app"] = "IndexTranslate-native".into();
         v["build_id"] = 1.into();
         assert!(parse(&v, GH).is_err());
         let name = format!("IndexTranslate-native-{VERSION}-win64.exe");
         v["assets"][0]["name"] = name.clone().into();
-        v["assets"][0]["url"] = format!("{GH}/v{VERSION}/{name}").into();
+        v["assets"][0]["url"] = format!("{GH}/rust-v{VERSION}/{name}").into();
         assert!(parse(&v, GH).unwrap().is_some());
         v["assets"][0]["sha256"] = "".into();
         assert!(parse(&v, GH).is_err());
