@@ -26,6 +26,7 @@ pub struct App {
     server: proxy::Server,
     save: Mutex<()>,
     active_job: Mutex<String>,
+    recording: Mutex<Option<tokio_util::sync::CancellationToken>>,
 }
 impl App {
     pub fn new(engine: Arc<Engine>, root: PathBuf, settings: Value) -> Self {
@@ -39,6 +40,20 @@ impl App {
             server: Default::default(),
             save: Mutex::default(),
             active_job: Mutex::default(),
+            recording: Mutex::default(),
+        }
+    }
+}
+impl Drop for App {
+    fn drop(&mut self) {
+        self.stop_audio()
+    }
+}
+impl App {
+    pub fn stop_audio(&self) {
+        if let Some(token) = self.recording.lock().unwrap().take() {
+            token.cancel();
+            engine::cancel(&self.engine, "captions".into());
         }
     }
 }
@@ -57,6 +72,7 @@ pub struct Command {
     group: String,
     dual: bool,
     online: bool,
+    rect: [i32; 4],
 }
 impl Command {
     pub fn capture(w: &Desktop, op: &str, langs: &[Value], app: &App) -> Self {
@@ -101,7 +117,7 @@ impl Command {
             request.instruction.clear();
             request.timeout = 20;
         }
-        let settings = json!({"model":if custom{"custom"}else{&request.model},"source_lang":request.source,"target_lang":request.target,
+        let settings = json!({"native_startup":w.get_startup(),"native_tray":w.get_tray_hide(),"native_float":w.get_floating(),"model":if custom{"custom"}else{&request.model},"source_lang":request.source,"target_lang":request.target,
             "instruction":request.instruction,"theme":if w.get_dark(){"dark"}else{"light"},"ui_language":if w.get_english(){"en"}else{"zh"},
             "cache_enabled":w.get_cache(),"fallback_enabled":w.get_fallback(),"fallback_first_token":w.get_delay(),
             "batch_concurrency":w.get_parallel(),"autostart_proxy":w.get_auto_start(),"proxy_port":w.get_port(),
@@ -128,6 +144,12 @@ impl Command {
             group: w.get_group_name().to_string(),
             dual: w.get_dual(),
             online: w.get_online(),
+            rect: [
+                w.get_patch_x(),
+                w.get_patch_y(),
+                w.get_patch_w(),
+                w.get_patch_h(),
+            ],
         }
     }
 }
@@ -141,6 +163,11 @@ fn save_document(snapshot: &Value, dual: bool) -> Result<(), String> {
         .and_then(|jobs| jobs.iter().find(|j| j["id"] == snapshot["id"]))
         .ok_or("请选择任务")?;
     let kind = value(&job["kind"]);
+    if kind == "pdf" {
+        let bytes = super::pdf::render(snapshot["items"].as_array().ok_or("任务缺少分段")?, dual)
+            .map_err(err)?;
+        return save_bytes("pdf", &bytes);
+    }
     let (kind, output) = if kind == "image" || kind == "image_batch" {
         (
             "md",
@@ -152,7 +179,7 @@ fn save_document(snapshot: &Value, dual: bool) -> Result<(), String> {
                 .collect::<Vec<_>>()
                 .join("\n\n"),
         )
-    } else if matches!(kind, "markdown" | "subtitle" | "json_i18n" | "pdf") {
+    } else if matches!(kind, "markdown" | "subtitle" | "json_i18n") {
         (
             "txt",
             snapshot["items"]
@@ -174,6 +201,9 @@ fn save_document(snapshot: &Value, dual: bool) -> Result<(), String> {
             )?,
         )
     };
+    save_bytes(kind, output.as_bytes())
+}
+fn save_bytes(kind: &str, bytes: &[u8]) -> Result<(), String> {
     let Some(path) = rfd::FileDialog::new()
         .set_file_name(format!("translated.{kind}"))
         .save_file()
@@ -181,7 +211,7 @@ fn save_document(snapshot: &Value, dual: bool) -> Result<(), String> {
         return Ok(());
     };
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().ok_or("无效路径")?).map_err(err)?;
-    tmp.write_all(output.as_bytes()).map_err(err)?;
+    tmp.write_all(bytes).map_err(err)?;
     tmp.as_file().sync_all().map_err(err)?;
     tmp.persist(path).map_err(err)?;
     Ok(())
@@ -192,7 +222,8 @@ async fn import_files(app: &App, r: &Request) -> Result<String, String> {
             .add_filter(
                 "Documents + Images",
                 &[
-                    "md", "srt", "vtt", "txt", "json", "jpg", "jpeg", "png", "gif", "webp", "bmp",
+                    "pdf", "md", "srt", "vtt", "txt", "json", "jpg", "jpeg", "png", "gif", "webp",
+                    "bmp",
                 ],
             )
             .pick_files()
@@ -221,12 +252,17 @@ async fn import_files(app: &App, r: &Request) -> Result<String, String> {
             continue;
         }
         let format = Format::for_extension(&kind)?;
+        let root = app.root.clone();
         let long = r.model == LONG;
         let (original, items) = tokio::task::spawn_blocking(move || {
             if fs::metadata(&path).map_err(err)?.len() > 32 * 1024 * 1024 {
                 return Err("文件超过 32 MB".to_owned());
             }
-            let text = decode(&fs::read(path).map_err(err)?)?;
+            let text = if matches!(format, Format::PdfText) {
+                super::extensions::read("pdf", &path, &root)?
+            } else {
+                decode(&fs::read(path).map_err(err)?)?
+            };
             let items = format.parse(&text, long)?;
             Ok::<_, String>((text, items))
         })
@@ -256,6 +292,46 @@ async fn import_files(app: &App, r: &Request) -> Result<String, String> {
 async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, String> {
     let op = c.op.as_str();
     match op {
+        "install" => {
+            let root = app.root.clone();
+            if !root.join("extensions/whisper-1.7.6").exists() {
+                tokio::task::spawn_blocking(move || super::extensions::install(&root).map_err(err))
+                    .await
+                    .map_err(err)??;
+            }
+            return Ok(json!({"status":"Whisper · OK"}));
+        }
+        "folder" => {
+            let folder = app.root.join("extensions");
+            fs::create_dir_all(&folder).map_err(err)?;
+            std::process::Command::new("explorer.exe")
+                .arg(folder)
+                .spawn()
+                .map_err(err)?;
+            return Ok(Value::Null);
+        }
+        "ocr" | "asr" | "pdf" => {
+            let root = app.root.clone();
+            let kind = c.op;
+            return tokio::task::spawn_blocking(move || {
+                let filter: &[&str] = match kind.as_str() {
+                    "pdf" => &["pdf"],
+                    "asr" => &["wav"],
+                    _ => &["png", "jpg", "jpeg", "bmp"],
+                };
+                let Some(path) = rfd::FileDialog::new().add_filter(&kind, filter).pick_file()
+                else {
+                    return Ok(Value::Null);
+                };
+                let text = super::extensions::read(&kind, &path, &root)?;
+                if text.chars().count() > 96000 {
+                    return Err("超过长文上限，请从批量页导入文档".into());
+                }
+                Ok(json!({"input":text}))
+            })
+            .await
+            .map_err(err)?;
+        }
         "save" => {
             #[cfg(windows)]
             {
@@ -266,6 +342,10 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                 };
             }
             let _guard = app.save.lock().unwrap();
+            let startup = c.settings["native_startup"] == true;
+            if (profile::load(&app.root).map_err(err)?["native_startup"] == true) != startup {
+                super::platform::startup(startup).map_err(err)?
+            }
             profile::save(&app.root, &c.settings).map_err(err)?;
             return Ok(json!({"status":"已保存 / Saved"}));
         }
@@ -283,7 +363,43 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                 .map_err(err)?;
             return Ok(Value::Null);
         }
-        "translate" | "probe" => {
+        "translate" | "probe" | "selection" | "replace" | "clipboard" | "snip" => {
+            let mut target = None;
+            if matches!(op, "selection" | "replace" | "clipboard" | "snip") {
+                let (hwnd, text) = if op == "snip" {
+                    let root = app.root.clone();
+                    let text = tokio::task::spawn_blocking(move || {
+                        let dir = tempfile::tempdir_in(&root).map_err(err)?;
+                        let path = dir.path().join("screen.png");
+                        super::snip::capture(c.rect, &path)?;
+                        super::extensions::read("ocr", &path, &root)
+                    })
+                    .await
+                    .map_err(err)??;
+                    (0, text)
+                } else if op == "clipboard" {
+                    use windows::ApplicationModel::DataTransfer::Clipboard;
+                    let text = Clipboard::GetContent()
+                        .and_then(|c| c.GetTextAsync()?.join())
+                        .map_err(err)?;
+                    (0, text.to_string())
+                } else {
+                    tokio::task::spawn_blocking(super::platform::selection)
+                        .await
+                        .map_err(err)??
+                };
+                c.request.text = text.clone();
+                if op == "replace" {
+                    target = Some((hwnd, text.clone()))
+                }
+                let quick = op != "replace";
+                let _ = ui.upgrade_in_event_loop(move |w| {
+                    w.set_quick(quick);
+                    w.set_busy_page(0);
+                    w.set_original(text.into());
+                    w.set_page(0);
+                });
+            }
             if c.request.target == "auto" {
                 return Err("请指定目标语言".into());
             }
@@ -307,6 +423,14 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                 },
             )
             .await?;
+            if let Some((hwnd, text)) = target {
+                let translated = value(&response["text"]).to_owned();
+                tokio::task::spawn_blocking(move || {
+                    super::platform::replace(hwnd, &text, &translated)
+                })
+                .await
+                .map_err(err)??;
+            }
             return Ok(if probe {
                 json!({"status":"连接成功 / Connected"})
             } else {
@@ -454,6 +578,72 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
 }
 
 pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
+    if c.op == "captions" {
+        if ui.get_recording() {
+            app.stop_audio();
+            ui.set_recording(false);
+            return;
+        }
+        if !app
+            .root
+            .join("extensions/whisper-1.7.6/ggml-model.bin")
+            .is_file()
+        {
+            ui.set_status("请先安装 Whisper".into());
+            return;
+        }
+        let token = tokio_util::sync::CancellationToken::new();
+        *app.recording.lock().unwrap() = Some(token.clone());
+        ui.set_recording(true);
+        ui.set_caption("WASAPI…".into());
+        let bilingual = ui.get_bilingual();
+        let weak = ui.as_weak();
+        let audio_stop = token.clone();
+        let root = app.root.clone();
+        let engine = app.engine.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let worker =
+            tokio::task::spawn_blocking(move || super::captions::capture(&root, audio_stop, tx));
+        tokio::spawn(async move {
+            while let Some(line) = rx.recv().await {
+                if token.is_cancelled() {
+                    break;
+                }
+                let mut text = line.trim().to_owned();
+                if bilingual {
+                    let mut request = c.request.clone();
+                    request.text = text.clone();
+                    request.history_limit = Some(0);
+                    request.cache = false;
+                    let response = engine::translate(&engine, "captions".into(), request, |_| {
+                        !token.is_cancelled()
+                    })
+                    .await;
+                    text.push('\n');
+                    match response {
+                        Ok(result) => text.push_str(value(&result["text"])),
+                        Err(error) => text.push_str(&error),
+                    }
+                }
+                let active = token.clone();
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    if !active.is_cancelled() {
+                        ui.set_caption(text.into())
+                    }
+                });
+            }
+            let result = worker.await.map_err(err).and_then(|r| r);
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                if !token.is_cancelled() {
+                    ui.set_recording(false);
+                    if let Err(e) = result {
+                        ui.set_status(e.into())
+                    }
+                }
+            });
+        });
+        return;
+    }
     let op = c.op.clone();
     let page = c.page;
     if op == "restore" {
@@ -464,7 +654,21 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
     }
     let busy = matches!(
         op.as_str(),
-        "translate" | "probe" | "run" | "warn" | "one" | "failed" | "import"
+        "install"
+            | "snip"
+            | "selection"
+            | "replace"
+            | "clipboard"
+            | "ocr"
+            | "asr"
+            | "pdf"
+            | "translate"
+            | "probe"
+            | "run"
+            | "warn"
+            | "one"
+            | "failed"
+            | "import"
     );
     if busy {
         if ui.get_busy() {
@@ -483,7 +687,14 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
         ui.set_list_generation(ui.get_list_generation().wrapping_add(1));
     }
     let generation = ui.get_list_generation();
-    if op == "translate" {
+    if matches!(
+        op.as_str(),
+        "translate" | "replace" | "selection" | "clipboard" | "snip"
+    ) {
+        if op != "snip" {
+            ui.set_patch_w(0)
+        }
+        ui.set_quick(false);
         ui.set_translated("".into())
     }
     let weak = ui.as_weak();
@@ -505,6 +716,9 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
             let data = match result {
                 Ok(v) => v,
                 Err(e) => {
+                    if matches!(op.as_str(), "selection" | "snip" | "clipboard" | "replace") {
+                        ui.set_quick(true);
+                    }
                     ui.set_status(e.into());
                     return;
                 }
@@ -525,7 +739,10 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
                 });
                 return;
             }
-            if op == "translate" {
+            if matches!(
+                op.as_str(),
+                "translate" | "replace" | "selection" | "clipboard" | "snip"
+            ) {
                 ui.set_translated(value(&data["text"]).into());
                 ui.set_status(
                     format!(
@@ -551,6 +768,15 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
                 if op != "refresh" {
                     ui.invoke_action("refresh".into());
                 }
+                return;
+            }
+            if let Some(input) = data["input"].as_str() {
+                if op == "pdf" || input.chars().count() > 12000 {
+                    ui.set_model(3)
+                }
+                ui.set_original(input.into());
+                ui.set_translated("".into());
+                ui.set_page(0);
                 return;
             }
             if data["status"].is_string() {

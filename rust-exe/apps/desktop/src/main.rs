@@ -1,8 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod captions;
+mod extensions;
+mod pdf;
 mod pictures;
 #[cfg(windows)]
 mod platform;
 mod services;
+mod snip;
 mod view;
 use index_core::{engine::Engine, profile, prompt::MODELS, store::Store};
 use serde_json::{Value, json};
@@ -30,6 +34,9 @@ fn restore(w: &Desktop, p: &Value, langs: &[Value]) {
             .position(|pair| pair[0] == p[key])
             .map_or(default, |i| i as i32)
     };
+    w.set_startup(p["native_startup"] == true);
+    w.set_tray_hide(p["native_tray"] == true);
+    w.set_floating(p["native_float"] != false);
     w.set_src(lang("source_lang", 0));
     w.set_dst(lang("target_lang", 1));
     w.set_model(
@@ -65,8 +72,18 @@ fn restore(w: &Desktop, p: &Value, langs: &[Value]) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if env::args().nth(1).as_deref() == Some("--worker-v1") {
+        return extensions::worker();
+    }
     #[cfg(windows)]
-    let _instance = platform::Instance::acquire("Local\\IndexTranslateRustPreview")?;
+    let _instance = match platform::Instance::acquire("Local\\IndexTranslateRustPreview") {
+        Ok(handle) => handle,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            platform::signal(true)?;
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
     let live = env::args().any(|s| s == "--smoke-test-live");
     let testing = live || env::args().any(|s| s == "--smoke-test");
     let ephemeral = if testing {
@@ -120,7 +137,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tray.on_exit_app(|| {
         let _ = slint::quit_event_loop();
     });
-    w.window().on_close_requested(|| {
+    let weak = w.as_weak();
+    w.window().on_close_requested(move || {
+        if let Some(w) = weak.upgrade()
+            && w.get_tray_hide()
+        {
+            if w.get_recording() {
+                w.invoke_action("captions".into());
+            }
+            return slint::CloseRequestResponse::HideWindow;
+        }
         let _ = slint::quit_event_loop();
         slint::CloseRequestResponse::HideWindow
     });
@@ -128,6 +154,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let service = app.clone();
     w.on_action(move |op| {
         if let Some(ui) = weak.upgrade() {
+            if op == "select" {
+                ui.set_quick(false);
+                if let Err(e) = snip::select(&ui) {
+                    ui.set_status(e.to_string().into())
+                }
+                return;
+            }
             let command = Command::capture(&ui, op.as_str(), &langs, &service);
             services::dispatch(service.clone(), &ui, command);
         }
@@ -149,6 +182,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let weak = w.as_weak();
+    let shutdown = app.clone();
     w.on_select_job(move |i| {
         if let Some(ui) = weak.upgrade() {
             let id = value(&app.jobs.lock().unwrap()[i as usize]["id"]).to_owned();
@@ -164,21 +198,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = w.as_weak();
         let stop = tokio_util::sync::CancellationToken::new();
         let token = stop.clone();
-        let thread = std::thread::spawn(move || match platform::Hotkey::register() {
-            Ok(key) => {
-                while !token.is_cancelled() {
-                    if key.pressed() {
-                        let _ = weak.upgrade_in_event_loop(|ui| {
-                            let _ = ui.show();
-                            ui.window().set_minimized(false);
+        let thread = std::thread::spawn(move || {
+            let signal = platform::signal(false).ok();
+            let mut keys = Vec::new();
+            for key in 0x75..=0x78 {
+                match if key == 0x78 {
+                    platform::Hotkey::register()
+                } else {
+                    platform::Hotkey::bind(key)
+                } {
+                    Ok(k) => keys.push(k),
+                    Err(_) => {
+                        let _ = weak.upgrade_in_event_loop(move |w| {
+                            w.set_status(format!("Ctrl+Alt+F{} 已被占用", key - 0x6f).into())
                         });
                     }
-                    std::thread::sleep(Duration::from_millis(60));
                 }
             }
-            Err(_) => {
-                let _ =
-                    weak.upgrade_in_event_loop(|ui| ui.set_status("Ctrl+Alt+F9 已被占用".into()));
+            while !token.is_cancelled() {
+                let key = if signal.as_ref().is_some_and(|s| s.raised()) {
+                    Some(0x78)
+                } else {
+                    platform::Hotkey::pressed()
+                };
+                if let Some(k) = key {
+                    let _ = weak.upgrade_in_event_loop(move |w| {
+                        if k == 0x78 {
+                            let _ = w.show();
+                            w.window().set_minimized(false);
+                        } else if !w.get_busy() {
+                            w.invoke_action(if k == 0x75 {
+                                "select".into()
+                            } else if k == 0x76 {
+                                "selection".into()
+                            } else {
+                                "replace".into()
+                            });
+                        }
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(40));
             }
         });
         (stop, thread)
@@ -229,7 +288,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         )
                         .expect("save smoke screenshot");
                     }
-                    if ui.get_page() == 4 {
+                    if ui.get_page() == 5 {
                         let _ = slint::quit_event_loop();
                         return;
                     }
@@ -241,12 +300,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         );
     }
-    let result = w.run();
+    let float = view::FloatView::new()?;
+    let owner = w.as_weak();
+    float.window().on_close_requested(move || {
+        if let Some(ui) = owner.upgrade() {
+            ui.set_quick(false)
+        }
+        slint::CloseRequestResponse::HideWindow
+    });
+    let weak = w.as_weak();
+    let timer = slint::Timer::default();
+    let mut last = slint::SharedString::default();
+    let mut shown = false;
+    timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_millis(100),
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                let text = if ui.get_translated().is_empty() {
+                    ui.get_status()
+                } else {
+                    ui.get_translated()
+                };
+                if ui.get_floating() && ui.get_quick() {
+                    if !shown {
+                        if ui.get_patch_w() > 0 {
+                            float.window().set_position(slint::PhysicalPosition::new(
+                                ui.get_patch_x(),
+                                ui.get_patch_y(),
+                            ));
+                            float.window().set_size(slint::PhysicalSize::new(
+                                ui.get_patch_w().max(220) as u32,
+                                ui.get_patch_h().max(95) as u32,
+                            ));
+                        }
+                        let _ = float.show();
+                        shown = true;
+                    }
+                    if text != last {
+                        float.set_result(text.clone());
+                        last = text
+                    }
+                } else if shown {
+                    let _ = float.hide();
+                    shown = false;
+                }
+            }
+        },
+    );
+    w.show()?;
+    let result = slint::run_event_loop_until_quit();
     #[cfg(windows)]
     {
         hotkey.0.cancel();
         let _ = hotkey.1.join();
     }
+    shutdown.stop_audio();
     result?;
     if live && (w.get_translated().is_empty() || !w.get_status().contains("Cache")) {
         return Err(format!("Live translation/cache check failed: {}", w.get_status()).into());

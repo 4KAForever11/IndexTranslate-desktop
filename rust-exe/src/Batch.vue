@@ -81,6 +81,7 @@ watch(
   (active) => {
     if (active) sync()
   },
+  { immediate: true },
 )
 async function drop(event: DragEvent) {
   const transfer = event.dataTransfer

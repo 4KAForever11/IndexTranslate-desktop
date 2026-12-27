@@ -54,18 +54,33 @@ fn main() {
             let mut dir = app.path().app_local_data_dir()?;
             if let Some(profile) = prepare_profile(&dir)? {
                 dir = std::env::current_exe()?.with_file_name("IndexTranslatePreviewData");
-                window = window.data_directory(profile.path().to_owned());
-                app.manage(profile);
+                let web = dir.join("WebView");
+                if fs::create_dir_all(&web)
+                    .and_then(|_| tempfile::tempfile_in(&web))
+                    .is_ok()
+                {
+                    window = window.data_directory(web);
+                } else {
+                    window = window.data_directory(profile.path().to_owned());
+                    app.manage(profile);
+                }
             }
-            let db = if fs::create_dir_all(&dir).is_ok() {
-                store::Store::open(Some(&dir)).or_else(|_| store::Store::open(None))?
-            } else {
-                store::Store::open(None)?
-            };
-            app.manage(Arc::new(Engine::new(db)?));
+            let init = std::thread::spawn(move || {
+                let db = if fs::create_dir_all(&dir).is_ok() {
+                    store::Store::open(Some(&dir)).or_else(|_| store::Store::open(None))?
+                } else {
+                    store::Store::open(None)?
+                };
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Engine::new(db)?)
+            });
             app.manage(engine::proxy::Server::default());
             app.manage(batch::Queue::default());
             window.build()?;
+            let engine = init
+                .join()
+                .map_err(|_| io::Error::other("Engine initialization failed"))?
+                .map_err(io::Error::other)?;
+            app.manage(Arc::new(engine));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

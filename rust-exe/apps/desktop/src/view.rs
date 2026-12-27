@@ -13,12 +13,30 @@ slint::slint! {
         }
     }
 
+    export component FloatView inherits Window {
+        title:"IndexTranslate";
+        always-on-top:true;
+        preferred-width:420px; preferred-height:165px;
+        in property <string> result;
+        VerticalLayout {padding:10px; TextEdit {read-only:true;wrap:word-wrap;text:root.result;} }
+    }
     export component Desktop inherits Window {
         title: "IndexTranslate · Rust";
         icon: @image-url("../../../../assets/icon.png");
         min-width: 840px; min-height: 550px;
         preferred-width: 1080px; preferred-height: 710px;
         in-out property <bool> english;
+        in-out property <bool> startup;
+        in-out property <bool> recording;
+        in-out property <bool> bilingual;
+        in-out property <string> caption;
+        in-out property <bool> tray-hide;
+        in-out property <bool> quick;
+        in-out property <int> patch-x;
+        in-out property <int> patch-y;
+        in-out property <int> patch-w;
+        in-out property <int> patch-h;
+        in-out property <bool> floating;
         in-out property <bool> dark;
         in-out property <int> page;
         in-out property <int> model;
@@ -70,8 +88,8 @@ slint::slint! {
                 Image { width: 32px; height: 32px; source: root.icon; }
                 Text { text: "IndexTranslate"; font-size: 19px; font-weight: 700; vertical-alignment:center; }
                 Rectangle { horizontal-stretch:1; }
-                for label[i] in [root.tr("翻译","Translate"),root.tr("历史","History"),root.tr("术语表","Glossary"),root.tr("批量","Batch"),root.tr("设置","Settings")] : Button {
-                    text: label; primary: root.page==i;
+                for label[i] in [root.tr("翻译","Translate"),root.tr("历史","History"),root.tr("术语表","Glossary"),root.tr("批量","Batch"),root.tr("设置","Settings"),root.tr("扩展","Extensions")] : Button {
+                    text: i==5 && root.recording?root.tr("字幕中","Live"):label; primary: root.page==i;
                     clicked => {
                         root.page=i;
                         root.rows=[];
@@ -82,6 +100,23 @@ slint::slint! {
                         root.action("refresh");
                     }
                 }
+            }
+            if root.page==5 : VerticalLayout {
+                HorizontalLayout {spacing:8px;
+                    CheckBox {checked <=> root.floating;text:root.tr("悬浮译文","Floating result");}
+                    Button {text:root.tr("剪贴板翻译","Clipboard");enabled:!root.busy;clicked=>{root.action("clipboard");}}
+                    Text {text:root.tr("划词 Ctrl+Alt+F7    原位替换 Ctrl+Alt+F8","Selection Ctrl+Alt+F7    Replace Ctrl+Alt+F8");vertical-alignment:center;}
+                }
+                spacing:16px;
+                Text {text:root.tr("扩展中心","Extensions"); font-size:22px; font-weight:700; }
+                HorizontalLayout { Text { text:"PDF · lopdf"; vertical-alignment:center; } Button {text:root.tr("打开 PDF","Open PDF");enabled:!root.busy;clicked=>{root.action("pdf");}} }
+                HorizontalLayout { Text { text:"OCR · Windows"; vertical-alignment:center; } Button {text:root.tr("框选翻译 Ctrl+Alt+F6","Snip Ctrl+Alt+F6");enabled:!root.busy;clicked=>{root.action("select");}} Button {text:root.tr("识别图片","Recognize image");enabled:!root.busy;clicked=>{root.action("ocr");}} }
+                HorizontalLayout { Text { text:"ASR · Whisper"; vertical-alignment:center; } Button {text:root.tr("安装 36 MB","Install 36 MB");enabled:!root.busy;clicked=>{root.action("install");}} Button {text:root.tr("转写 WAV","Transcribe WAV");enabled:!root.busy;clicked=>{root.action("asr");}} Button {text:root.tr("扩展目录","Extensions folder");clicked=>{root.action("folder");}} }
+                HorizontalLayout { spacing:12px;
+                    Button {primary:root.recording;text:root.recording?root.tr("停止系统字幕","Stop captions"):root.tr("系统音频字幕","System captions");clicked=>{root.action("captions");}}
+                    CheckBox {checked <=> root.bilingual; enabled:!root.recording;text:root.tr("发送字幕给翻译模型","Send captions to translation model");}
+                }
+                TextEdit {text:root.caption;read-only:true;wrap:word-wrap;}
             }
             if root.page==0 || root.page==3 : HorizontalLayout {
                 spacing: 8px;
@@ -212,6 +247,8 @@ slint::slint! {
                 HorizontalLayout {
                     spacing:8px;
                     Button {text:root.tr("保存设置","Save settings");primary:true;clicked=>{root.action("save");}}
+                    CheckBox {checked <=> root.startup; text:root.tr("开机自启","At login");}
+                    CheckBox {checked <=> root.tray-hide; text:root.tr("关闭到托盘","To tray");}
                     Button {text:root.tr("打开日志","Logs");clicked=>{root.action("logs");}}
                     Rectangle {horizontal-stretch:1;}
                     Text {text:"IndexTranslate 3.0 · #MadeWithSlint";vertical-alignment:center;}

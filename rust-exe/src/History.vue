@@ -54,6 +54,7 @@ watch(
   (active) => {
     if (active) refresh()
   },
+  { immediate: true },
 )
 watch(keyword, () => {
   clearTimeout(timer)

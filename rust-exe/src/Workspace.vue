@@ -1,16 +1,18 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { defineAsyncComponent, computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { ArrowLeftRight, ImagePlus, Copy, Eraser, Square, Play, X, PlugZap, Link } from '@lucide/vue'
-import Glossary from './Glossary.vue'
-import History from './History.vue'
+const Glossary = defineAsyncComponent(() => import('./Glossary.vue'))
+const History = defineAsyncComponent(() => import('./History.vue'))
 import ProxyPanel from './ProxyPanel.vue'
-import Batch from './Batch.vue'
+const Batch = defineAsyncComponent(() => import('./Batch.vue'))
 import {encode,thumbnail} from './images'
 import { library, warning, update, enabled, conflicts } from './library'
 import { languages, styles } from './catalog.json'
 
-defineProps<{ tab: string }>()
+const props = defineProps<{ tab: string }>()
+const visited = reactive(new Set<string>())
+watch(() => props.tab, tab => visited.add(tab), { immediate: true })
 const emit=defineEmits<{translate:[]}>()
 const models = ['Index-Translate-35B-A3B','Index-Translate-9B','Index-Translate-2B','Index-Nailong-9B']
 const labels = ['35B · 旗舰','9B · 均衡','2B · 极速','9B · 长文']
@@ -142,8 +144,8 @@ async function copy(){
 
 <template>
   <p v-if="warning" class="warn">{{warning}}</p>
-  <div v-show="tab==='术语表'"><Glossary/></div>
-  <History :active="tab==='历史'" :busy="!!running" @load="restore"/>
+  <div v-show="tab==='术语表'"><Glossary v-if="visited.has('术语表')"/></div>
+  <History v-if="visited.has('历史')" :active="tab==='历史'" :busy="!!running" @load="restore"/>
   <div v-show="tab==='翻译'||tab==='批量'">
     <fieldset :disabled="!!running">
       <div class="bar">
@@ -170,7 +172,7 @@ async function copy(){
         <input v-if="prefs.model===models[3]" type="number" min="1" max="131072" placeholder="max_tokens" v-model="maxTokens"/>
       </div>
     </fieldset>
-    <div v-show="tab==='批量'"><Batch :active="tab==='批量'" :options="()=>({...request(false),text:'',image:'',key:key,endpoint:prefs.endpoint.trim()})"/></div>
+    <div v-show="tab==='批量'"><Batch v-if="visited.has('批量')" :active="tab==='批量'" :options="()=>({...request(false),text:'',image:'',key:key,endpoint:prefs.endpoint.trim()})"/></div>
     <div v-show="tab==='翻译'" class="editors">
       <section @dragover.prevent @drop.prevent="loadImage($event.dataTransfer?.files[0])">
         <div class="top"><strong>原文</strong>
