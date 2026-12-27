@@ -204,12 +204,17 @@ impl Store {
             db.execute_batch(&format!("PRAGMA {schema}.user_version={version}"))?;
         }
         tx.commit()?;
+        let _ = db.execute_batch("PRAGMA cache_size=-1024; PRAGMA mmap_size=0; PRAGMA shrink_memory;");
         Ok(Self {
             db,
             hits: 0,
             lookups: 0,
             persistent: dir.is_some(),
         })
+    }
+
+    pub fn shrink_memory(&self) {
+        let _ = self.db.execute_batch("PRAGMA shrink_memory;");
     }
 
     pub fn lookup(&mut self, key: &str, days: u32) -> Result<Option<(String, String)>> {

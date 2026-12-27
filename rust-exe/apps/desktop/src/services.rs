@@ -23,6 +23,8 @@ pub struct App {
     pub picture: Mutex<String>,
     pub rows: Mutex<Value>,
     pub jobs: Mutex<Value>,
+    pub extensions: Mutex<Vec<Value>>,
+    pub dropped: Mutex<Vec<PathBuf>>,
     queue: batch::Queue,
     server: proxy::Server,
     pub save: Mutex<()>,
@@ -38,6 +40,8 @@ impl App {
             picture: Mutex::default(),
             rows: Mutex::default(),
             jobs: Mutex::default(),
+            extensions: Mutex::default(),
+            dropped: Mutex::default(),
             queue: Default::default(),
             server: Default::default(),
             save: Mutex::default(),
@@ -68,6 +72,9 @@ pub struct Command {
     pdf_mode: bool,
     plural: bool,
     past: bool,
+    batch_filter: i32,
+    image_url: String,
+    ext_selected: i32,
     job: String,
     selected: Value,
     keyword: String,
@@ -75,9 +82,17 @@ pub struct Command {
     term: String,
     meaning: String,
     group: String,
+    selected_group: String,
     dual: bool,
     online: bool,
     rect: [i32; 4],
+}
+fn parse_qps(raw: &str) -> f64 {
+    raw.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map_or(3.0, |v| v.clamp(0.0, 30.0))
 }
 impl Command {
     pub fn capture(w: &Desktop, op: &str, langs: &[Value], app: &App) -> Self {
@@ -99,12 +114,7 @@ impl Command {
             custom,
             source: lang(w.get_src()),
             target: lang(w.get_dst()),
-            instruction: [w.get_style_prompt(), w.get_instruction()]
-                .iter()
-                .map(|s| s.as_str().trim())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n"),
+            instruction: w.get_instruction().trim().to_string(),
             endpoint: w.get_endpoint().trim().to_owned(),
             key: w.get_secret().to_string(),
             source_process: if w.get_record_source()
@@ -125,15 +135,21 @@ impl Command {
             } else {
                 "*".into()
             },
-            timeout: s["timeout"].as_u64().unwrap_or(120),
+            timeout: w.get_timeout_sec().clamp(10, 300) as u64,
             cache: w.get_cache(),
-            days: s["cache_ttl_days"].as_u64().unwrap_or(7) as u32,
+            days: w.get_cache_ttl().clamp(1, 90) as u32,
             capacity: s["cache_max_rows"].as_u64().unwrap_or(10000) as u32,
-            history_limit: Some(s["keep_history"].as_u64().unwrap_or(500) as u32),
+            history_limit: Some(w.get_keep_history().clamp(0, 5000) as u32),
             fallback: w.get_fallback(),
             first_seconds: w.get_delay() as u64,
             batch_concurrency: Some(w.get_parallel() as usize),
-            temperature: s["temperature"].as_f64().unwrap_or(0.),
+            temperature: w
+                .get_temperature()
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map_or(0.0, |v| v.clamp(0.0, 2.0)),
             ..Default::default()
         };
         if op == "probe" {
@@ -143,12 +159,59 @@ impl Command {
             request.instruction.clear();
             request.timeout = 20;
         }
+        let qps = parse_qps(&w.get_proxy_qps());
         let settings = if matches!(op, "save" | "proxy" | "stats" | "clear") {
-            json!({"native_source":w.get_record_source(),"stream":w.get_streaming(),"use_glossary":w.get_glossary_on(),"native_startup":w.get_startup(),"native_tray":w.get_tray_hide(),"native_float":w.get_floating(),"model":if custom{"custom"}else{&request.model},"source_lang":request.source,"target_lang":request.target,
-            "active_style":w.get_style_id().to_string(),"instruction":w.get_instruction().to_string(),"theme":if w.get_dark(){"dark"}else{"light"},"ui_language":if w.get_english(){"en"}else{"zh"},
-            "cache_enabled":w.get_cache(),"fallback_enabled":w.get_fallback(),"fallback_first_token":w.get_delay(),
-            "batch_concurrency":w.get_parallel(),"autostart_proxy":w.get_auto_start(),"proxy_port":w.get_port(),
-            "native_proxy_backup":w.get_use_backup(),"fallback_api_base":request.endpoint,"fallback_model":w.get_custom().to_string()})
+            json!({
+                "native_source": w.get_record_source(),
+                "stream": w.get_streaming(),
+                "use_glossary": w.get_glossary_on(),
+                "native_startup": w.get_startup(),
+                "native_tray": w.get_tray_hide(),
+                "native_float": w.get_floating(),
+                "always_on_top": w.get_pin(),
+                "capture_target": if w.get_capture_target() == 1 { "main" } else { "popup" },
+                "temperature": request.temperature,
+                "model": if custom { "custom" } else { &request.model },
+                "source_lang": request.source,
+                "target_lang": request.target,
+                "active_style": w.get_style_id().to_string(),
+                "instruction": w.get_instruction().to_string(),
+                "theme": if w.get_dark() { "dark" } else { "light" },
+                "ui_language": if w.get_english() { "en" } else { "zh" },
+                "api_base": w.get_api_base().trim().to_string(),
+                "timeout": w.get_timeout_sec().clamp(10, 300),
+                "cache_ttl_days": w.get_cache_ttl().clamp(1, 90),
+                "keep_history": w.get_keep_history().clamp(0, 5000),
+                "cache_enabled": w.get_cache(),
+                "fallback_enabled": w.get_fallback(),
+                "fallback_first_token": w.get_delay(),
+                "batch_concurrency": w.get_parallel(),
+                "rate_max_concurrency": w.get_rate_concurrency().clamp(1, 8),
+                "rate_min_interval": w
+                    .get_rate_interval()
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map_or(0.25, |v| v.clamp(0.0, 3.0)),
+                "autostart_proxy": w.get_auto_start(),
+                "proxy_port": w.get_port(),
+                "proxy_max_concurrency": w.get_proxy_concurrency().clamp(1, 32),
+                "proxy_qps": qps,
+                "proxy_cache": w.get_proxy_cache(),
+                "proxy_cache_size": w.get_proxy_cache_size().clamp(0, 50000),
+                "proxy_inject_glossary": w.get_proxy_glossary(),
+                "proxy_fallback": w.get_proxy_fallback(),
+                "native_proxy_backup": w.get_use_backup(),
+                "fallback_api_base": request.endpoint,
+                "fallback_model": w.get_custom().to_string(),
+                "shot_hotkey": w.get_shot_hotkey().trim().to_string(),
+                "popup_hotkey": w.get_popup_hotkey().trim().to_string(),
+                "popup_enabled": w.get_popup_enabled(),
+                "replace_hotkey": w.get_replace_hotkey().trim().to_string(),
+                "replace_enabled": w.get_replace_enabled(),
+                "show_hotkey": w.get_show_hotkey().trim().to_string()
+            })
         } else {
             Value::Null
         };
@@ -171,6 +234,9 @@ impl Command {
             pdf_mode: w.get_pdf_mode(),
             plural: w.get_plural(),
             past: w.get_past(),
+            batch_filter: w.get_batch_filter(),
+            image_url: w.get_image_url().to_string(),
+            ext_selected: w.get_ext_selected(),
             history_page: w.get_history_page().max(0) as u32,
             request,
             settings,
@@ -185,6 +251,16 @@ impl Command {
             term: w.get_term().to_string(),
             meaning: w.get_meaning().to_string(),
             group: w.get_group_name().to_string(),
+            selected_group: {
+                let idx = w.get_glossary_group_index();
+                if idx >= 0 {
+                    slint::Model::row_data(&w.get_glossary_groups(), idx as usize)
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "默认".into())
+                } else {
+                    "默认".into()
+                }
+            },
             dual: w.get_dual(),
             online: w.get_online(),
             rect: [
@@ -245,6 +321,23 @@ fn term_formats() {
     assert_eq!(parse_terms("\"a,b\",甲", true).unwrap()[0].0, "a,b");
     assert!(parse_terms("blank", false).is_err());
 }
+
+#[test]
+fn qps_and_folder_collect() {
+    assert_eq!(parse_qps("3.5"), 3.5);
+    assert_eq!(parse_qps("0"), 0.0);
+    assert_eq!(parse_qps("99"), 30.0);
+    assert_eq!(parse_qps("bad"), 3.0);
+
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let sub = tmp.path().join("nested");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(tmp.path().join("a.txt"), "hello").unwrap();
+    fs::write(tmp.path().join("ignore.exe"), "bin").unwrap();
+    fs::write(sub.join("b.md"), "# hi").unwrap();
+    let found = collect_paths(vec![tmp.path().to_path_buf()]);
+    assert_eq!(found.len(), 2);
+}
 fn save_document(snapshot: &Value, dual: bool) -> Result<(), String> {
     let job = snapshot["jobs"]
         .as_array()
@@ -304,26 +397,50 @@ pub fn save_bytes(kind: &str, bytes: &[u8]) -> Result<(), String> {
     tmp.persist(path).map_err(err)?;
     Ok(())
 }
-async fn import_files(app: &App, r: &Request, pdf: bool) -> Result<String, String> {
-    let paths = tokio::task::spawn_blocking(move || {
-        if pdf {
-            return rfd::FileDialog::new()
-                .add_filter("PDF", &["pdf"])
-                .pick_files();
+fn is_image_ext(ext: &str) -> bool {
+    matches!(ext, "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp")
+}
+
+fn is_supported_ext(ext: &str) -> bool {
+    is_image_ext(ext) || matches!(ext, "pdf" | "md" | "srt" | "vtt" | "txt" | "json")
+}
+
+fn collect_paths(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = roots;
+    stack.reverse();
+    while let Some(path) = stack.pop() {
+        if out.len() >= 500 {
+            break;
         }
-        rfd::FileDialog::new()
-            .add_filter(
-                "Documents + Images",
-                &[
-                    "pdf", "md", "srt", "vtt", "txt", "json", "jpg", "jpeg", "png", "gif", "webp",
-                    "bmp",
-                ],
-            )
-            .pick_files()
-    })
-    .await
-    .map_err(err)?
-    .unwrap_or_default();
+        if path.is_dir() {
+            if let Ok(entries) = fs::read_dir(&path) {
+                let mut children: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+                children.sort();
+                children.reverse();
+                stack.extend(children);
+            }
+        } else if path.is_file() {
+            let ext = path
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
+            if is_supported_ext(&ext) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+async fn import_paths(app: &App, r: &Request, raw_paths: Vec<PathBuf>) -> Result<String, String> {
+    let paths = tokio::task::spawn_blocking(move || collect_paths(raw_paths))
+        .await
+        .map_err(err)?;
+    if paths.is_empty() {
+        return Ok(String::new());
+    }
     let mut id = String::new();
     let mut photos = Vec::new();
     for path in paths {
@@ -337,10 +454,7 @@ async fn import_files(app: &App, r: &Request, pdf: bool) -> Result<String, Strin
             .unwrap_or_default()
             .to_string_lossy()
             .to_lowercase();
-        if matches!(
-            kind.as_str(),
-            "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp"
-        ) {
+        if is_image_ext(&kind) {
             photos.push(path);
             continue;
         }
@@ -382,9 +496,284 @@ async fn import_files(app: &App, r: &Request, pdf: bool) -> Result<String, Strin
     Ok(id)
 }
 
+async fn import_files(app: &App, r: &Request, pdf: bool, folder: bool) -> Result<String, String> {
+    let paths = tokio::task::spawn_blocking(move || {
+        if folder {
+            return rfd::FileDialog::new().pick_folder().map(|p| vec![p]);
+        }
+        if pdf {
+            return rfd::FileDialog::new()
+                .add_filter("PDF", &["pdf"])
+                .pick_files();
+        }
+        rfd::FileDialog::new()
+            .add_filter(
+                "Documents + Images",
+                &[
+                    "pdf", "md", "srt", "vtt", "txt", "json", "jpg", "jpeg", "png", "gif", "webp",
+                    "bmp",
+                ],
+            )
+            .pick_files()
+    })
+    .await
+    .map_err(err)?
+    .unwrap_or_default();
+    import_paths(app, r, paths).await
+}
+
 async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, String> {
     let op = c.op.as_str();
     match op {
+        "paste-image" => {
+            let item = tokio::task::spawn_blocking(|| -> Result<_, String> {
+                let bmp = super::platform::clipboard_image_bmp()
+                    .ok_or("剪贴板中没有图片")?;
+                let img = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
+                    .map_err(|e| format!("无法解码剪贴板图片: {e}"))?;
+                super::pictures::from_dynamic(&img, "clipboard.png")
+            })
+            .await
+            .map_err(err)??;
+            *app.picture.lock().unwrap() = value(&item["image"]).into();
+            let thumb = value(&item["meta"]["thumb"]).to_owned();
+            let _ = ui.upgrade_in_event_loop(move |w| {
+                w.set_picture(super::pictures::preview(&thumb));
+                w.set_attached(true);
+            });
+            return Ok(json!({"status": "已粘贴剪贴板图片 / Image pasted"}));
+        }
+        "attach-url" => {
+            let url = c.image_url.clone();
+            let item = tokio::task::spawn_blocking(move || super::pictures::from_url(&url))
+                .await
+                .map_err(err)??;
+            *app.picture.lock().unwrap() = value(&item["image"]).into();
+            let thumb = value(&item["meta"]["thumb"]).to_owned();
+            let _ = ui.upgrade_in_event_loop(move |w| {
+                w.set_picture(super::pictures::preview(&thumb));
+                w.set_attached(true);
+                w.set_show_url_bar(false);
+            });
+            return Ok(json!({"status": "已加载图片链接 / Image URL loaded"}));
+        }
+        "drop-import" => {
+            let dropped = std::mem::take(&mut *app.dropped.lock().unwrap());
+            if dropped.is_empty() {
+                return Ok(Value::Null);
+            }
+            if c.page == 0 {
+                let first = &dropped[0];
+                let ext = first
+                    .extension()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase();
+                if first.is_file() && is_image_ext(&ext) && dropped.len() == 1 {
+                    if c.request.model == LONG {
+                        return Err("长文模型仅支持文本，图片请选择其他模型".into());
+                    }
+                    let path = first.clone();
+                    let item = tokio::task::spawn_blocking(move || {
+                        super::pictures::read(vec![path]).map(|mut v| v.pop())
+                    })
+                    .await
+                    .map_err(err)??;
+                    if let Some(item) = item {
+                        *app.picture.lock().unwrap() = value(&item["image"]).into();
+                        let thumb = value(&item["meta"]["thumb"]).to_owned();
+                        let _ = ui.upgrade_in_event_loop(move |w| {
+                            w.set_picture(super::pictures::preview(&thumb));
+                            w.set_attached(true);
+                        });
+                    }
+                    return Ok(json!({"status": "已拖入图片 / Image dropped"}));
+                }
+                if first.is_file() && dropped.len() == 1 && matches!(ext.as_str(), "txt" | "md" | "srt" | "vtt" | "json") {
+                    let path = first.clone();
+                    let text = tokio::task::spawn_blocking(move || {
+                        if fs::metadata(&path).map_err(err)?.len() > 4 * 1024 * 1024 {
+                            return Err("文件较大，请切到批量页拖入".into());
+                        }
+                        decode(&fs::read(&path).map_err(err)?)
+                    })
+                    .await
+                    .map_err(err)??;
+                    if text.chars().count() <= 96000 {
+                        return Ok(json!({"input": text}));
+                    }
+                }
+                // Multiple files or folder dropped on Translate page -> import to Batch!
+                let id = import_paths(app, &c.request, dropped).await?;
+                if !id.is_empty() {
+                    let _ = ui.upgrade_in_event_loop(move |w| {
+                        w.set_pdf_mode(false);
+                        w.set_page(3);
+                        w.set_job_id(id.into());
+                        w.invoke_action("refresh".into());
+                    });
+                    return Ok(json!({"status": "已拖入批量队列 / Imported to batch"}));
+                }
+                return Err("未找到支持的文件".into());
+            }
+            if c.page == 2 {
+                let first = dropped[0].clone();
+                let ext = first
+                    .extension()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase();
+                if !first.is_file() || !matches!(ext.as_str(), "txt" | "csv") {
+                    return Err("术语表仅支持拖入 TXT 或 CSV 文件".into());
+                }
+                let entries = tokio::task::spawn_blocking(move || {
+                    let text = decode(&fs::read(&first).map_err(err)?)?;
+                    parse_terms(&text, ext == "csv")
+                })
+                .await
+                .map_err(err)??;
+                let mut store = app.engine.store.lock().unwrap();
+                let group = if c.group.trim().is_empty() {
+                    "默认".to_string()
+                } else {
+                    c.group.clone()
+                };
+                let groups = store.snapshot().map_err(err)?;
+                if !groups["groups"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|g| g[0] == group)
+                {
+                    store.edit(Edit::Create { name: group.clone() }).map_err(err)?;
+                }
+                store
+                    .edit(Edit::Save {
+                        name: group,
+                        entries,
+                        plural: c.plural,
+                        past: c.past,
+                    })
+                    .map_err(err)?;
+                let mut data = store.snapshot().map_err(err)?;
+                data["terms"].as_array_mut().unwrap().retain(|v| {
+                    v.to_string()
+                        .to_lowercase()
+                        .contains(&c.keyword.to_lowercase())
+                });
+                return Ok(data);
+            }
+            if c.page == 3 {
+                if c.pdf_mode {
+                    c.request.model = LONG.into();
+                    c.request.custom = false;
+                }
+                let id = import_paths(app, &c.request, dropped).await?;
+                if !id.is_empty() {
+                    c.job = id;
+                }
+                let mut data = batch::jobs(
+                    &app.engine,
+                    &app.queue,
+                    json!({"op":"list","id":c.job}),
+                )
+                .await?;
+                if c.pdf_mode {
+                    data["jobs"]
+                        .as_array_mut()
+                        .ok_or("任务列表无效")?
+                        .retain(|v| v["kind"] == "pdf" && v["model"] == LONG);
+                }
+                return Ok(data);
+            }
+            return Ok(Value::Null);
+        }
+        "ext-install-zip" => {
+            let root = app.root.clone();
+            let name = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+                let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Extension ZIP", &["zip"])
+                    .pick_file()
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(super::extensions::install_zip(&root, &path)?))
+            })
+            .await
+            .map_err(err)??;
+            if let Some(name) = name {
+                let _ = ui.upgrade_in_event_loop(|w| w.invoke_action("refresh".into()));
+                return Ok(json!({"status": format!("已安装扩展: {name}")}));
+            }
+            return Ok(Value::Null);
+        }
+        "ext-preflight" => {
+            let root = app.root.clone();
+            let report = tokio::task::spawn_blocking(move || super::extensions::preflight(&root))
+                .await
+                .map_err(err)?;
+            let _ = ui.upgrade_in_event_loop(move |w| w.set_preflight_report(report.into()));
+            return Ok(json!({"status": "预检完成 / Preflight done"}));
+        }
+        "ext-update-all" => {
+            let root = app.root.clone();
+            let report = tokio::task::spawn_blocking(move || -> Result<String, String> {
+                if !root.join("extensions/whisper-1.7.6/ggml-model.bin").is_file() {
+                    super::extensions::install(&root).map_err(err)?;
+                }
+                Ok(super::extensions::preflight(&root))
+            })
+            .await
+            .map_err(err)??;
+            let _ = ui.upgrade_in_event_loop(move |w| {
+                w.set_preflight_report(report.into());
+                w.invoke_action("refresh".into());
+            });
+            return Ok(json!({"status": "批量检查完成 / Extensions checked"}));
+        }
+        "ext-toggle" => {
+            let ext = app
+                .extensions
+                .lock()
+                .unwrap()
+                .get(c.ext_selected as usize)
+                .cloned()
+                .ok_or("请先选择一个扩展")?;
+            let id = value(&ext["id"]).to_string();
+            let _guard = app.save.lock().unwrap();
+            let prefs = profile::load(&app.root).map_err(err)?;
+            let mut disabled: Vec<String> =
+                serde_json::from_value(prefs["disabled_extensions"].clone()).unwrap_or_default();
+            if let Some(pos) = disabled.iter().position(|x| x == &id) {
+                disabled.remove(pos);
+            } else {
+                disabled.push(id);
+            }
+            profile::save(&app.root, &json!({"disabled_extensions": disabled})).map_err(err)?;
+            let _ = ui.upgrade_in_event_loop(|w| w.invoke_action("refresh".into()));
+            return Ok(json!({"status": "扩展状态已更新"}));
+        }
+        "ext-uninstall" => {
+            let ext = app
+                .extensions
+                .lock()
+                .unwrap()
+                .get(c.ext_selected as usize)
+                .cloned()
+                .ok_or("请先选择一个扩展")?;
+            let id = value(&ext["id"]).to_string();
+            let name = value(&ext["name"]).to_string();
+            let origin = value(&ext["origin"]).to_string();
+            if origin != "native" {
+                return Err("旧版 2.x 扩展为只读展示，请在旧版扩展目录中手动管理".into());
+            }
+            let root = app.root.clone();
+            tokio::task::spawn_blocking(move || super::extensions::uninstall(&root, &id))
+                .await
+                .map_err(err)??;
+            let _ = ui.upgrade_in_event_loop(|w| w.invoke_action("refresh".into()));
+            return Ok(json!({"status": format!("已卸载扩展: {name}")}));
+        }
         "attach" => {
             let item = tokio::task::spawn_blocking(|| -> Result<_, String> {
                 let Some(path) = rfd::FileDialog::new()
@@ -493,11 +882,10 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                     .map_err(err)??;
                     (0, text)
                 } else if op == "clipboard" {
-                    use windows::ApplicationModel::DataTransfer::Clipboard;
-                    let text = Clipboard::GetContent()
-                        .and_then(|c| c.GetTextAsync()?.join())
-                        .map_err(err)?;
-                    (0, text.to_string())
+                    let text = tokio::task::spawn_blocking(super::platform::clipboard_text)
+                        .await
+                        .map_err(err)??;
+                    (0, text)
                 } else {
                     tokio::task::spawn_blocking(super::platform::selection)
                         .await
@@ -567,26 +955,84 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
             } else {
                 op
             };
-            let s = &app.settings;
             let allow = c.settings["native_proxy_backup"] == true;
-            let cfg=serde_json::from_value(json!({"port":c.settings["proxy_port"],"rate":s["proxy_qps"].as_f64().unwrap_or(3.),
-                "capacity":if s["proxy_cache"]==false{0}else{s["proxy_cache_size"].as_u64().unwrap_or(2000)},
-                "concurrency":s["proxy_max_concurrency"].as_u64().unwrap_or(4),"fallback":s["proxy_fallback"]!=false,
-                "glossary":s["proxy_inject_glossary"]!=false,"firstSeconds":c.request.first_seconds,
-                "endpoint":if allow{c.request.endpoint}else{String::new()},"key":if allow{c.request.key}else{String::new()},
-                "model":c.settings["fallback_model"]})).map_err(err)?;
-            return proxy::proxy(&app.server, &app.engine, op.into(), Some(cfg)).await;
+            let cache_on = c.settings["proxy_cache"] != false;
+            let cfg = serde_json::from_value(json!({
+                "port": c.settings["proxy_port"],
+                "rate": c.settings["proxy_qps"].as_f64().unwrap_or(3.0),
+                "capacity": if !cache_on { 0 } else { c.settings["proxy_cache_size"].as_u64().unwrap_or(2000) },
+                "concurrency": c.settings["proxy_max_concurrency"].as_u64().unwrap_or(4),
+                "fallback": c.settings["proxy_fallback"] != false,
+                "glossary": c.settings["proxy_inject_glossary"] != false,
+                "firstSeconds": c.request.first_seconds,
+                "endpoint": if allow { c.request.endpoint } else { String::new() },
+                "key": if allow { c.request.key } else { String::new() },
+                "model": c.settings["fallback_model"]
+            }))
+            .map_err(err)?;
+            let res = proxy::proxy(&app.server, &app.engine, op.into(), Some(cfg)).await;
+            if op == "clear" {
+                app.engine.store.lock().unwrap().shrink_memory();
+            }
+            return res;
         }
         _ => {}
     }
     match c.page {
-        1 => history::history(
-            &app.engine,
-            if op == "purge" { "clear" } else { op }.into(),
-            c.selected["id"].as_i64().unwrap_or(0),
-            c.keyword,
-            c.history_page,
-        ),
+        5 => {
+            let root = app.root.clone();
+            let disabled: Vec<String> = {
+                let _guard = app.save.lock().unwrap();
+                profile::load(&root)
+                    .ok()
+                    .and_then(|p| serde_json::from_value(p["disabled_extensions"].clone()).ok())
+                    .unwrap_or_default()
+            };
+            let list = tokio::task::spawn_blocking(move || super::extensions::list(&root, &disabled))
+                .await
+                .map_err(err)?;
+            let labels: Vec<String> = list
+                .iter()
+                .map(|e| {
+                    let origin = if e["origin"] == "legacy" {
+                        "[旧版 2.x] "
+                    } else {
+                        ""
+                    };
+                    let state = if e["enabled"] == true {
+                        "已启用"
+                    } else {
+                        "已停用"
+                    };
+                    format!(
+                        "{origin}[{state}] {} v{} ({}) — {}",
+                        value(&e["name"]),
+                        value(&e["version"]),
+                        value(&e["size"]),
+                        value(&e["description"])
+                    )
+                })
+                .collect();
+            *app.extensions.lock().unwrap() = list;
+            let _ = ui.upgrade_in_event_loop(move |w| {
+                w.set_ext_rows(strings(labels));
+                w.set_ext_selected(-1);
+            });
+            Ok(Value::Null)
+        }
+        1 => {
+            let res = history::history(
+                &app.engine,
+                if op == "purge" { "clear" } else { op }.into(),
+                c.selected["id"].as_i64().unwrap_or(0),
+                c.keyword,
+                c.history_page,
+            );
+            if op == "purge" {
+                app.engine.store.lock().unwrap().shrink_memory();
+            }
+            res
+        }
         2 => {
             if op == "save-terms" {
                 let data = app.engine.store.lock().unwrap().snapshot().map_err(err)?;
@@ -660,6 +1106,35 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                         past: c.past,
                     })
                     .map_err(err)?;
+            } else if op == "group-create" {
+                if c.group.trim().is_empty() {
+                    return Err("请填写分组名".into());
+                }
+                store
+                    .edit(Edit::Create {
+                        name: c.group.trim().to_string(),
+                    })
+                    .map_err(err)?;
+            } else if op == "group-rename" {
+                let target = c.group.trim().to_string();
+                if target.is_empty() || c.selected_group == "默认" {
+                    return Err("请选择非默认分组并填写新名称".into());
+                }
+                store
+                    .edit(Edit::Rename {
+                        name: c.selected_group.clone(),
+                        new: target,
+                    })
+                    .map_err(err)?;
+            } else if op == "group-delete" {
+                if c.group.trim().is_empty() || c.group.trim() == "默认" {
+                    return Err("默认分组不能删除".into());
+                }
+                store
+                    .edit(Edit::Remove {
+                        name: c.group.trim().to_string(),
+                    })
+                    .map_err(err)?;
             } else if op == "enable" || op == "disable" {
                 store
                     .edit(Edit::Enable {
@@ -685,12 +1160,35 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
         }
         3 => {
             match op {
-                "import" | "pdf-import" => {
+                "clear-jobs" => {
+                    let list = batch::jobs(&app.engine, &app.queue, json!({"op":"list","id":""})).await?;
+                    if let Some(jobs) = list["jobs"].as_array() {
+                        for j in jobs {
+                            if let Some(id) = j["id"].as_str() {
+                                let _ = batch::jobs(
+                                    &app.engine,
+                                    &app.queue,
+                                    json!({"op":"delete","id":id}),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    c.job.clear();
+                    app.engine.store.lock().unwrap().shrink_memory();
+                }
+                "import" | "pdf-import" | "import-folder" => {
                     if op == "pdf-import" {
                         c.request.model = LONG.into();
                         c.request.custom = false;
                     }
-                    let id = import_files(app, &c.request, op == "pdf-import").await?;
+                    let id = import_files(
+                        app,
+                        &c.request,
+                        op == "pdf-import",
+                        op == "import-folder",
+                    )
+                    .await?;
                     if !id.is_empty() {
                         c.job = id
                     }
@@ -791,6 +1289,17 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                 .await?;
                 data["jobs"] = jobs;
             }
+            if c.batch_filter > 0
+                && let Some(items) = data["items"].as_array_mut()
+            {
+                items.retain(|row| match c.batch_filter {
+                    1 => matches!(value(&row["status"]), "pending" | "paused" | "running"),
+                    2 => value(&row["status"]) == "failed",
+                    3 => !value(&row["warn"]).is_empty(),
+                    4 => value(&row["status"]) == "done",
+                    _ => true,
+                });
+            }
             Ok(data)
         }
         _ => Ok(Value::Null),
@@ -869,19 +1378,36 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
     if op == "restore" {
         ui.set_original(value(&c.selected["text"]).into());
         ui.set_translated(value(&c.selected["result"]).into());
+        let thumb = value(&c.selected["thumb"]);
+        if !thumb.is_empty() {
+            let img = super::pictures::preview(thumb);
+            if img.size().width > 0 {
+                *app.picture.lock().unwrap() = thumb.to_string();
+                ui.set_picture(img);
+                ui.set_attached(true);
+            }
+        }
         ui.set_page(0);
         return;
     }
     let busy = matches!(
         op.as_str(),
         "install"
+            | "ext-install-zip"
+            | "ext-preflight"
+            | "ext-update-all"
+            | "ext-uninstall"
             | "csv"
             | "json"
             | "review"
             | "pdf-import"
+            | "import-folder"
+            | "drop-import"
             | "load-terms"
             | "save-terms"
+            | "paste-image"
             | "attach"
+            | "attach-url"
             | "snip"
             | "selection"
             | "replace"
@@ -905,6 +1431,8 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
         if !matches!(op.as_str(), "import" | "pdf-import") {
             ui.set_busy_page(page);
         }
+        ui.set_status_kind(0);
+        ui.set_elapsed("".into());
         ui.set_status("处理中 / Working…".into());
     }
     // Invalidate old snapshots on navigation and before applying a list mutation.
@@ -924,6 +1452,7 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
         ui.set_quick(false);
         ui.set_translated("".into())
     }
+    let started = std::time::Instant::now();
     let weak = ui.as_weak();
     tokio::spawn(async move {
         let result = apply(&app, &weak, c).await;
@@ -946,6 +1475,7 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
                     if matches!(op.as_str(), "selection" | "snip" | "clipboard" | "replace") {
                         ui.set_quick(true);
                     }
+                    ui.set_status_kind(3);
                     ui.set_status(e.into());
                     return;
                 }
@@ -971,21 +1501,18 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
                 "translate" | "replace" | "selection" | "clipboard" | "snip"
             ) {
                 ui.set_translated(value(&data["text"]).into());
-                ui.set_status(
-                    format!(
-                        "{} · {}",
-                        value(&data["model"]),
-                        if data["cached"] == true {
-                            "Cache"
-                        } else {
-                            "OK"
-                        }
-                    )
-                    .into(),
-                );
+                ui.set_status_kind(1);
+                let tag = if data["cached"] == true {
+                    "Cache"
+                } else {
+                    "OK"
+                };
+                ui.set_status(format!("{} · {}", value(&data["model"]), tag).into());
+                ui.set_elapsed(format!("耗时 {:.1}s", started.elapsed().as_secs_f32()).into());
                 return;
             }
             if busy {
+                ui.set_status_kind(1);
                 ui.set_status("完成 / Done".into())
             }
             if ui.get_page() != page {
@@ -1029,6 +1556,17 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
                     ui.invoke_action("refresh".into());
                     return;
                 }
+            }
+            if page == 2
+                && let Some(groups) = data["groups"].as_array()
+            {
+                let names: Vec<String> = groups.iter().map(|g| value(&g[0]).to_string()).collect();
+                let active_idx = names
+                    .iter()
+                    .position(|n| n == ui.get_group_name().as_str())
+                    .unwrap_or(0) as i32;
+                ui.set_glossary_groups(strings(names));
+                ui.set_glossary_group_index(active_idx);
             }
             let disabled = data["groups"]
                 .as_array()

@@ -228,9 +228,308 @@ pub fn install(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     unpack(root, &zip, &model)
 }
 
+fn dir_size(path: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total = total.saturating_add(dir_size(&p));
+            } else if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn format_size(bytes: u64) -> String {
+    if bytes == 0 {
+        "—".into()
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", bytes / 1024)
+    } else {
+        format!("{:.1} MB", bytes as f64 / 1048576.0)
+    }
+}
+
+fn legacy_extensions_dir(root: &Path) -> Option<std::path::PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(std::path::PathBuf::from)?;
+    let legacy = local.join("IndexTranslate").join("extensions");
+    if legacy != root.join("extensions") && legacy.is_dir() {
+        Some(legacy)
+    } else {
+        None
+    }
+}
+
+fn scan_dir(dir: &Path, origin: &str, disabled: &[String], out: &mut Vec<Value>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut dirs: Vec<_> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for path in dirs {
+        let folder = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        if folder.starts_with('.') {
+            continue;
+        }
+        let manifest_path = path.join("manifest.json");
+        let (id, name, version, desc) = if let Ok(raw) = fs::read_to_string(&manifest_path)
+            && let Ok(v) = serde_json::from_str::<Value>(&raw)
+        {
+            (
+                v["id"].as_str().unwrap_or(&folder).to_string(),
+                v["name"].as_str().unwrap_or(&folder).to_string(),
+                v["version"].as_str().unwrap_or("0.0.0").to_string(),
+                v["description"].as_str().unwrap_or("").to_string(),
+            )
+        } else if folder == "whisper-1.7.6" {
+            let ready = path.join("whisper-cli.exe").is_file() && path.join("ggml-model.bin").is_file();
+            (
+                "whisper-1.7.6".into(),
+                "Whisper ASR 运行时".into(),
+                "1.7.6".into(),
+                if ready {
+                    "离线语音转写与系统音频字幕 (ggml-tiny-q5_1)".into()
+                } else {
+                    "文件不完整，请重新安装".into()
+                },
+            )
+        } else {
+            (
+                folder.clone(),
+                folder.clone(),
+                "—".into(),
+                "未包含 manifest.json 的扩展目录".into(),
+            )
+        };
+        let enabled = !disabled.iter().any(|d| d == &id);
+        let size = dir_size(&path);
+        out.push(json!({
+            "id": id,
+            "name": name,
+            "version": version,
+            "description": desc,
+            "size": format_size(size),
+            "enabled": enabled,
+            "origin": origin,
+            "path": path.display().to_string(),
+        }));
+    }
+}
+
+/// List managed extensions in `<root>/extensions` and any legacy 2.x extensions.
+pub fn list(root: &Path, disabled: &[String]) -> Vec<Value> {
+    let mut items = Vec::new();
+    scan_dir(&root.join("extensions"), "native", disabled, &mut items);
+    if let Some(legacy) = legacy_extensions_dir(root) {
+        scan_dir(&legacy, "legacy", disabled, &mut items);
+    }
+    items
+}
+
+fn safe_rel_path(name: &str) -> Result<std::path::PathBuf, String> {
+    let p = Path::new(name);
+    if p.is_absolute()
+        || name.contains("..")
+        || name.starts_with('/')
+        || name.starts_with('\\')
+        || name.contains(':')
+    {
+        return Err(format!("压缩包包含不安全路径: {name}"));
+    }
+    Ok(p.to_path_buf())
+}
+
+/// Install a local `.zip` extension package containing `manifest.json` with path-traversal protection.
+pub fn install_zip(root: &Path, zip_path: &Path) -> Result<String, String> {
+    let meta = fs::metadata(zip_path).map_err(|e| e.to_string())?;
+    if meta.len() > 250 * 1024 * 1024 {
+        return Err("扩展包超过 250 MB".into());
+    }
+    let file = fs::File::open(zip_path).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("无效 ZIP: {e}"))?;
+    let ext_root = root.join("extensions");
+    fs::create_dir_all(&ext_root).map_err(|e| e.to_string())?;
+    let stage = tempfile::tempdir_in(&ext_root).map_err(|e| e.to_string())?;
+    let mut total_unpacked = 0u64;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let rel = safe_rel_path(entry.name())?;
+        let out = stage.path().join(&rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+        } else {
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            total_unpacked = total_unpacked.saturating_add(entry.size());
+            if total_unpacked > 512 * 1024 * 1024 {
+                return Err("解压体积超过 512 MB 限制".into());
+            }
+            let mut dest = fs::File::create(&out).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut dest).map_err(|e| e.to_string())?;
+        }
+    }
+    // Support either root manifest.json or single top-level folder containing manifest.json
+    let content_dir = if stage.path().join("manifest.json").is_file() {
+        stage.path().to_path_buf()
+    } else {
+        let subdirs: Vec<_> = fs::read_dir(stage.path())
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        if subdirs.len() == 1 && subdirs[0].join("manifest.json").is_file() {
+            subdirs[0].clone()
+        } else {
+            return Err("扩展包缺少 manifest.json".into());
+        }
+    };
+    let manifest: Value = serde_json::from_str(
+        &fs::read_to_string(content_dir.join("manifest.json")).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("manifest.json 解析失败: {e}"))?;
+    let id = manifest["id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        })
+        .ok_or("manifest.json 缺少合法的 id")?;
+    let name = manifest["name"].as_str().unwrap_or(id).to_string();
+    let target = ext_root.join(id);
+    if target.exists() {
+        fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
+    }
+    fs::rename(&content_dir, &target).map_err(|e| e.to_string())?;
+    Ok(name)
+}
+
+pub fn uninstall(root: &Path, id: &str) -> Result<(), String> {
+    if id.is_empty() || id.contains("..") || id.contains('/') || id.contains('\\') {
+        return Err("无效扩展 ID".into());
+    }
+    let target = root.join("extensions").join(id);
+    if !target.exists() {
+        return Err("仅支持卸载当前原生扩展目录中的扩展".into());
+    }
+    fs::remove_dir_all(&target).map_err(|e| e.to_string())
+}
+
+/// Probe local extension directory, Windows OCR, Whisper runtime, and mirror reachability.
+pub fn preflight(root: &Path) -> String {
+    let mut lines = Vec::new();
+    let ext_dir = root.join("extensions");
+    match fs::create_dir_all(&ext_dir)
+        .and_then(|_| tempfile::NamedTempFile::new_in(&ext_dir))
+    {
+        Ok(_) => lines.push(format!("[OK] 扩展目录可写: {}", ext_dir.display())),
+        Err(e) => lines.push(format!("[FAIL] 扩展目录不可写: {e}")),
+    }
+    if let Some(legacy) = legacy_extensions_dir(root) {
+        let count = fs::read_dir(&legacy)
+            .map(|r| r.flatten().filter(|e| e.path().is_dir()).count())
+            .unwrap_or(0);
+        lines.push(format!(
+            "[INFO] 检测到旧版 2.x 扩展目录 ({count} 项): {}",
+            legacy.display()
+        ));
+    }
+    match OcrEngine::TryCreateFromUserProfileLanguages() {
+        Ok(_) => lines.push("[OK] Windows OCR 引擎就绪".into()),
+        Err(e) => lines.push(format!("[WARN] Windows OCR 不可用: {e}")),
+    }
+    let whisper_ok = ext_dir.join("whisper-1.7.6/whisper-cli.exe").is_file()
+        && ext_dir.join("whisper-1.7.6/ggml-model.bin").is_file();
+    lines.push(if whisper_ok {
+        "[OK] Whisper 1.7.6 运行时与模型就绪".into()
+    } else {
+        "[INFO] Whisper 1.7.6 尚未安装（可点击安装 36 MB）".into()
+    });
+    if let Ok(client) = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(6))
+        .build()
+    {
+        for (label, url) in [
+            (
+                "GitHub",
+                "https://raw.githubusercontent.com/4KAForever11/IndexTranslate-desktop/main/updates/latest.json",
+            ),
+            (
+                "Gitee",
+                "https://gitee.com/Oceanforever11/IndexTranslate-desktop/raw/main/updates/latest-gitee.json",
+            ),
+            (
+                "HF-Mirror",
+                "https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin",
+            ),
+        ] {
+            let start = Instant::now();
+            match client.head(url).send() {
+                Ok(res) if res.status().is_success() || res.status().is_redirection() => {
+                    lines.push(format!(
+                        "[OK] 镜像 {label}: HTTP {} ({} ms)",
+                        res.status().as_u16(),
+                        start.elapsed().as_millis()
+                    ));
+                }
+                Ok(res) => lines.push(format!("[WARN] 镜像 {label}: HTTP {}", res.status().as_u16())),
+                Err(e) => lines.push(format!("[FAIL] 镜像 {label}: {}", e.without_url())),
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 #[test]
 fn corrupt_archive_rejected() {
     assert!(verified(b"bad", ZIP_HASH).is_err());
+}
+
+#[test]
+fn zip_install_and_path_traversal_guard() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let bad_zip = tmp.path().join("bad.zip");
+    {
+        let mut z = zip::ZipWriter::new(fs::File::create(&bad_zip).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        z.start_file("../escape.txt", opts).unwrap();
+        z.write_all(b"evil").unwrap();
+        z.finish().unwrap();
+    }
+    assert!(install_zip(tmp.path(), &bad_zip).is_err());
+
+    let good_zip = tmp.path().join("good.zip");
+    {
+        let mut z = zip::ZipWriter::new(fs::File::create(&good_zip).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        z.start_file("demo-ext/manifest.json", opts).unwrap();
+        z.write_all(br#"{"id":"demo-ext","name":"Demo Ext","version":"1.0.0","description":"Test"}"#).unwrap();
+        z.finish().unwrap();
+    }
+    let name = install_zip(tmp.path(), &good_zip).unwrap();
+    assert_eq!(name, "Demo Ext");
+    let listed = list(tmp.path(), &[]);
+    assert!(listed.iter().any(|v| v["id"] == "demo-ext" && v["enabled"] == true));
+    uninstall(tmp.path(), "demo-ext").unwrap();
+    assert!(!tmp.path().join("extensions/demo-ext").exists());
 }
 #[test]
 #[ignore = "requires local Whisper runtime archive, model and WAV fixture"]

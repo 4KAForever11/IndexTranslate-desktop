@@ -1,17 +1,20 @@
 //! Win32 ownership is confined to this module.
 use std::{
     io,
+    path::PathBuf,
     ptr::{null, null_mut},
+    sync::{Mutex, OnceLock, mpsc},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LocalFree},
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, LocalFree, WPARAM},
     Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
     },
     System::Threading::CreateMutexW,
     UI::{
         Input::KeyboardAndMouse::{
-            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_F9,
+            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
+            UnregisterHotKey,
         },
         WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_HOTKEY},
     },
@@ -49,32 +52,110 @@ impl Drop for Instance {
 
 pub struct Hotkey(i32, std::marker::PhantomData<*mut ()>);
 impl Hotkey {
-    pub fn register() -> io::Result<Self> {
-        Self::bind(VK_F9)
-    }
+    #[cfg(test)]
     pub fn bind(key: u16) -> io::Result<Self> {
+        Self::bind_custom(key.into(), MOD_ALT | MOD_CONTROL, key as u32)
+    }
+    pub fn bind_custom(id: i32, modifiers: u32, vk: u32) -> io::Result<Self> {
         // SAFETY: a null HWND registers on this thread. The guard is !Send.
-        if unsafe {
-            RegisterHotKey(
-                null_mut(),
-                key.into(),
-                MOD_ALT | MOD_CONTROL | MOD_NOREPEAT,
-                key as u32,
-            )
-        } == 0
-        {
+        if unsafe { RegisterHotKey(null_mut(), id, modifiers | MOD_NOREPEAT, vk) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self(key.into(), std::marker::PhantomData))
+        Ok(Self(id, std::marker::PhantomData))
     }
-    pub fn pressed() -> Option<u16> {
+    pub fn pressed() -> Option<i32> {
         let mut msg = MSG::default();
         // SAFETY: only the owning thread consumes the registered hotkey messages.
         unsafe {
             (PeekMessageW(&mut msg, null_mut(), WM_HOTKEY, WM_HOTKEY, PM_REMOVE) != 0)
-                .then_some(msg.wParam as u16)
+                .then_some(msg.wParam as i32)
         }
     }
+}
+
+/// Parse a human-readable hotkey like `Ctrl+Alt+S` or `Ctrl+Shift+F7` into Win32 `(modifiers, vk, canonical)`.
+pub fn parse_hotkey(spec: &str) -> Result<(u32, u32, String), String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("快捷键为空".into());
+    }
+    let mut mods = 0u32;
+    let mut mod_labels = Vec::new();
+    let mut key_vk: Option<(u32, String)> = None;
+    for raw in trimmed.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        let upper = raw.to_ascii_uppercase();
+        match upper.as_str() {
+            "CTRL" | "CONTROL" => {
+                if mods & MOD_CONTROL == 0 {
+                    mods |= MOD_CONTROL;
+                    mod_labels.push("Ctrl");
+                }
+            }
+            "ALT" => {
+                if mods & MOD_ALT == 0 {
+                    mods |= MOD_ALT;
+                    mod_labels.push("Alt");
+                }
+            }
+            "SHIFT" => {
+                if mods & MOD_SHIFT == 0 {
+                    mods |= MOD_SHIFT;
+                    mod_labels.push("Shift");
+                }
+            }
+            "WIN" | "SUPER" | "META" => {
+                if mods & MOD_WIN == 0 {
+                    mods |= MOD_WIN;
+                    mod_labels.push("Win");
+                }
+            }
+            _ => {
+                if key_vk.is_some() {
+                    return Err(format!("包含多个主键: {spec}"));
+                }
+                let parsed = if upper.len() == 1 {
+                    let b = upper.as_bytes()[0];
+                    if b.is_ascii_uppercase() || b.is_ascii_digit() {
+                        Some((b as u32, upper.clone()))
+                    } else {
+                        None
+                    }
+                } else if let Some(num) = upper.strip_prefix('F').and_then(|s| s.parse::<u32>().ok())
+                    && (1..=24).contains(&num)
+                {
+                    Some((0x6F + num, format!("F{num}")))
+                } else {
+                    match upper.as_str() {
+                        "SPACE" => Some((0x20, "Space".into())),
+                        "TAB" => Some((0x09, "Tab".into())),
+                        "INSERT" | "INS" => Some((0x2D, "Insert".into())),
+                        "DELETE" | "DEL" => Some((0x2E, "Delete".into())),
+                        "HOME" => Some((0x24, "Home".into())),
+                        "END" => Some((0x23, "End".into())),
+                        "PAGEUP" | "PGUP" => Some((0x21, "PageUp".into())),
+                        "PAGEDOWN" | "PGDN" => Some((0x22, "PageDown".into())),
+                        "UP" => Some((0x26, "Up".into())),
+                        "DOWN" => Some((0x28, "Down".into())),
+                        "LEFT" => Some((0x25, "Left".into())),
+                        "RIGHT" => Some((0x27, "Right".into())),
+                        _ => None,
+                    }
+                };
+                let Some(vk) = parsed else {
+                    return Err(format!("不支持的按键: {raw}"));
+                };
+                key_vk = Some(vk);
+            }
+        }
+    }
+    let Some((vk, key_label)) = key_vk else {
+        return Err("缺少主键（例如 Ctrl+Alt+T）".into());
+    };
+    if mods == 0 {
+        return Err("全局快捷键至少需要一个修饰键（Ctrl/Alt/Shift/Win）".into());
+    }
+    mod_labels.push(&key_label);
+    Ok((mods, vk, mod_labels.join("+")))
 }
 impl Drop for Hotkey {
     fn drop(&mut self) {
@@ -347,5 +428,293 @@ pub fn foreground_name() -> String {
             .next()
             .unwrap_or_default()
             .to_string()
+    }
+}
+
+struct DropState {
+    orig_proc: isize,
+    tx: mpsc::Sender<Vec<PathBuf>>,
+}
+
+static DROP_STATE: OnceLock<Mutex<Option<DropState>>> = OnceLock::new();
+
+unsafe extern "system" fn drop_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    use windows_sys::Win32::UI::{
+        Shell::{DragFinish, DragQueryFileW, HDROP},
+        WindowsAndMessaging::{CallWindowProcW, WM_DROPFILES},
+    };
+    if msg == WM_DROPFILES {
+        let hdrop = wparam as HDROP;
+        let count = unsafe { DragQueryFileW(hdrop, 0xFFFF_FFFF, null_mut(), 0) };
+        let mut paths = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let len = unsafe { DragQueryFileW(hdrop, i, null_mut(), 0) };
+            if len > 0 {
+                let mut buf = vec![0u16; len as usize + 1];
+                let copied = unsafe { DragQueryFileW(hdrop, i, buf.as_mut_ptr(), len + 1) };
+                if copied > 0 {
+                    paths.push(PathBuf::from(String::from_utf16_lossy(
+                        &buf[..copied as usize],
+                    )));
+                }
+            }
+        }
+        unsafe { DragFinish(hdrop) };
+        if !paths.is_empty()
+            && let Some(cell) = DROP_STATE.get()
+            && let Ok(guard) = cell.lock()
+            && let Some(state) = guard.as_ref()
+        {
+            let _ = state.tx.send(paths);
+        }
+        return 0;
+    }
+    let orig = DROP_STATE
+        .get()
+        .and_then(|c| c.lock().ok())
+        .and_then(|g| g.as_ref().map(|s| s.orig_proc))
+        .unwrap_or(0);
+    if orig != 0 {
+        let proc: WNDPROC = unsafe { std::mem::transmute(orig) };
+        unsafe { CallWindowProcW(proc, hwnd, msg, wparam, lparam) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+
+/// Attach Win32 `WM_DROPFILES` to the main IndexTranslate window so users can drag files/folders in.
+pub fn install_file_drop(tx: mpsc::Sender<Vec<PathBuf>>) -> bool {
+    use windows_sys::Win32::UI::Shell::DragAcceptFiles;
+    struct Search {
+        pid: u32,
+        found: HWND,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let search = unsafe { &mut *(lparam as *mut Search) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == search.pid && unsafe { IsWindowVisible(hwnd) } != 0 {
+            let mut title = [0u16; 128];
+            let len = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
+            if len > 0
+                && String::from_utf16_lossy(&title[..len as usize]).contains("IndexTranslate")
+            {
+                search.found = hwnd;
+                return 0;
+            }
+        }
+        1
+    }
+    let mut search = Search {
+        pid: std::process::id(),
+        found: null_mut(),
+    };
+    unsafe { EnumWindows(Some(enum_cb), (&mut search as *mut Search) as LPARAM) };
+    if search.found.is_null() {
+        return false;
+    }
+    let cell = DROP_STATE.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap();
+    if guard.is_some() {
+        return true;
+    }
+    unsafe { DragAcceptFiles(search.found, 1) };
+    let prev = unsafe {
+        SetWindowLongPtrW(
+            search.found,
+            GWLP_WNDPROC,
+            drop_wndproc as *const () as usize as isize,
+        )
+    };
+    if prev == 0 {
+        return false;
+    }
+    *guard = Some(DropState {
+        orig_proc: prev,
+        tx,
+    });
+    true
+}
+
+struct ClipboardGuard;
+impl ClipboardGuard {
+    fn open() -> Result<Self, String> {
+        use windows_sys::Win32::System::DataExchange::OpenClipboard;
+        for _ in 0..5 {
+            // SAFETY: null HWND opens clipboard for the current task; Drop always closes it.
+            if unsafe { OpenClipboard(null_mut()) } != 0 {
+                return Ok(Self);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Err("剪贴板被其他程序占用，请稍后重试".into())
+    }
+}
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        // SAFETY: paired with OpenClipboard in ClipboardGuard::open.
+        unsafe { windows_sys::Win32::System::DataExchange::CloseClipboard() };
+    }
+}
+
+/// Read UTF-16 text synchronously from the Windows clipboard without blocking WinRT STA async.
+pub fn clipboard_text() -> Result<String, String> {
+    use windows_sys::Win32::System::{
+        DataExchange::{GetClipboardData, IsClipboardFormatAvailable},
+        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+    };
+    const CF_UNICODETEXT: u32 = 13;
+    for attempt in 0..3 {
+        unsafe {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+                return Err("剪贴板中没有文本".into());
+            }
+            let _guard = ClipboardGuard::open()?;
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if handle.is_null() {
+                if attempt < 2 {
+                    drop(_guard);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    continue;
+                }
+                return Err(format!("无法读取剪贴板文本 ({})", io::Error::last_os_error()));
+            }
+            let max_bytes = GlobalSize(handle);
+            let ptr = GlobalLock(handle) as *const u16;
+            if ptr.is_null() {
+                return Err("无法锁定剪贴板内存".into());
+            }
+            let max_u16 = (max_bytes / 2).min(4 * 1024 * 1024);
+            let slice = std::slice::from_raw_parts(ptr, max_u16);
+            let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let text = String::from_utf16_lossy(&slice[..len]);
+            GlobalUnlock(handle);
+            return Ok(text);
+        }
+    }
+    Err("无法读取剪贴板文本".into())
+}
+
+/// Write UTF-16 text synchronously to the Windows clipboard via Win32 CF_UNICODETEXT.
+pub fn set_clipboard_text(text: &str) -> Result<(), String> {
+    use windows_sys::Win32::{
+        Foundation::GlobalFree,
+        System::{
+            DataExchange::{EmptyClipboard, SetClipboardData},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+        },
+    };
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let bytes = wide.len() * 2;
+    unsafe {
+        let _guard = ClipboardGuard::open()?;
+        if EmptyClipboard() == 0 {
+            return Err("无法清空剪贴板".into());
+        }
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if hmem.is_null() {
+            return Err("剪贴板内存分配失败".into());
+        }
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            GlobalFree(hmem);
+            return Err("无法锁定剪贴板内存".into());
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        GlobalUnlock(hmem);
+        if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+            GlobalFree(hmem);
+            return Err("写入剪贴板失败".into());
+        }
+        Ok(())
+    }
+}
+
+/// Read raw BMP bytes (CF_DIB) from the Windows clipboard safely with RAII unlock & close.
+pub fn clipboard_image_bmp() -> Option<Vec<u8>> {
+    use windows_sys::Win32::System::{
+        DataExchange::{GetClipboardData, IsClipboardFormatAvailable},
+        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+    };
+    const CF_DIB: u32 = 8;
+    unsafe {
+        if IsClipboardFormatAvailable(CF_DIB) == 0 {
+            return None;
+        }
+        let _guard = ClipboardGuard::open().ok()?;
+        let handle = GetClipboardData(CF_DIB);
+        if handle.is_null() {
+            return None;
+        }
+        let size = GlobalSize(handle);
+        let ptr = GlobalLock(handle);
+        if ptr.is_null() {
+            return None;
+        }
+        let bmp = if (40..=64 * 1024 * 1024).contains(&size) {
+            let slice = std::slice::from_raw_parts(ptr as *const u8, size);
+            let header_size = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+            let bpp = u16::from_le_bytes([slice[14], slice[15]]);
+            let colors_used = u32::from_le_bytes([slice[32], slice[33], slice[34], slice[35]]);
+            let palette = if colors_used > 0 {
+                colors_used.saturating_mul(4)
+            } else if bpp <= 8 {
+                (1u32 << bpp).saturating_mul(4)
+            } else {
+                0
+            };
+            14u32
+                .checked_add(header_size)
+                .and_then(|v| v.checked_add(palette))
+                .and_then(|offset| {
+                    let total = 14u32.checked_add(size as u32)?;
+                    let mut out = Vec::with_capacity(total as usize);
+                    out.extend_from_slice(b"BM");
+                    out.extend_from_slice(&total.to_le_bytes());
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                    out.extend_from_slice(&offset.to_le_bytes());
+                    out.extend_from_slice(slice);
+                    Some(out)
+                })
+        } else {
+            None
+        };
+        GlobalUnlock(handle);
+        bmp
+    }
+}
+
+#[test]
+fn parse_hotkey_variants() {
+    let (m, vk, label) = parse_hotkey("ctrl + alt + s").unwrap();
+    assert_eq!(m, MOD_CONTROL | MOD_ALT);
+    assert_eq!(vk, b'S' as u32);
+    assert_eq!(label, "Ctrl+Alt+S");
+
+    let (m2, vk2, label2) = parse_hotkey("Shift+Ctrl+F7").unwrap();
+    assert_eq!(m2, MOD_SHIFT | MOD_CONTROL);
+    assert_eq!(vk2, 0x76);
+    assert_eq!(label2, "Shift+Ctrl+F7");
+
+    assert!(parse_hotkey("").is_err());
+    assert!(parse_hotkey("F7").is_err());
+    assert!(parse_hotkey("Ctrl+Alt").is_err());
+    assert!(parse_hotkey("Ctrl+UnknownKey").is_err());
+}
+
+#[test]
+fn clipboard_win32_round_trip() {
+    let previous = clipboard_text().ok();
+    let sample = "IndexTranslate 测试 123";
+    set_clipboard_text(sample).unwrap();
+    assert_eq!(clipboard_text().unwrap(), sample);
+    if let Some(prev) = previous {
+        let _ = set_clipboard_text(&prev);
     }
 }

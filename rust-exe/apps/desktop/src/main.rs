@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![recursion_limit = "256"]
 mod captions;
 mod extensions;
 mod maintenance;
@@ -34,13 +35,7 @@ fn catalog() -> &'static Value {
     static CATALOG: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     CATALOG.get_or_init(|| serde_json::from_str(include_str!("../../../src/catalog.json")).unwrap())
 }
-fn restore(w: &Desktop, p: &Value, langs: &[Value]) {
-    let lang = |key: &str, default: i32| {
-        langs
-            .iter()
-            .position(|pair| pair[0] == p[key])
-            .map_or(default, |i| i as i32)
-    };
+fn reload_styles(w: &Desktop, p: &Value) {
     let catalog = catalog();
     let mut styles = catalog["styles"].as_array().unwrap().clone();
     styles.extend(p["styles"].as_array().into_iter().flatten().cloned());
@@ -54,12 +49,27 @@ fn restore(w: &Desktop, p: &Value, langs: &[Value]) {
             .position(|v| v["id"] == p["active_style"])
             .unwrap_or(0) as i32,
     );
+}
+
+fn restore(w: &Desktop, p: &Value, langs: &[Value]) {
+    let lang = |key: &str, default: i32| {
+        langs
+            .iter()
+            .position(|pair| pair[0] == p[key])
+            .map_or(default, |i| i as i32)
+    };
+    reload_styles(w, p);
     w.set_record_source(p["native_source"] == true);
     w.set_streaming(p["stream"] != false);
     w.set_glossary_on(p["use_glossary"] != false);
     w.set_startup(p["native_startup"] == true);
     w.set_tray_hide(p["native_tray"] == true);
     w.set_floating(p["native_float"] != false);
+    w.set_pin(p["always_on_top"] == true);
+    w.set_capture_target(if p["capture_target"] == "main" { 1 } else { 0 });
+    w.set_temperature(
+        format!("{:.1}", p["temperature"].as_f64().unwrap_or(0.0).clamp(0.0, 2.0)).into(),
+    );
     w.set_src(lang("source_lang", 0));
     w.set_dst(lang("target_lang", 1));
     w.set_model(
@@ -69,6 +79,10 @@ fn restore(w: &Desktop, p: &Value, langs: &[Value]) {
             .map_or(if p["model"] == "custom" { 4 } else { 0 }, |i| i as i32),
     );
     w.set_instruction(value(&p["instruction"]).into());
+    w.set_api_base(value(&p["api_base"]).into());
+    w.set_timeout_sec(p["timeout"].as_i64().unwrap_or(120).clamp(10, 300) as i32);
+    w.set_cache_ttl(p["cache_ttl_days"].as_i64().unwrap_or(7).clamp(1, 90) as i32);
+    w.set_keep_history(p["keep_history"].as_i64().unwrap_or(500).clamp(0, 5000) as i32);
     w.set_dark(p["theme"] == "dark");
     w.set_english(p["ui_language"] == "en");
     w.set_cache(p["cache_enabled"] != false);
@@ -76,7 +90,38 @@ fn restore(w: &Desktop, p: &Value, langs: &[Value]) {
     w.set_auto_start(p["autostart_proxy"] != false);
     w.set_use_backup(p["native_proxy_backup"] == true);
     w.set_port(p["proxy_port"].as_i64().unwrap_or(8080).clamp(1, 65535) as i32);
+    w.set_proxy_concurrency(
+        p["proxy_max_concurrency"]
+            .as_i64()
+            .unwrap_or(4)
+            .clamp(1, 32) as i32,
+    );
+    w.set_proxy_qps(
+        format!("{:.1}", p["proxy_qps"].as_f64().unwrap_or(3.0).clamp(0.0, 30.0)).into(),
+    );
+    w.set_proxy_cache(p["proxy_cache"] != false);
+    w.set_proxy_cache_size(
+        p["proxy_cache_size"]
+            .as_i64()
+            .unwrap_or(2000)
+            .clamp(0, 50000) as i32,
+    );
+    w.set_proxy_glossary(p["proxy_inject_glossary"] != false);
+    w.set_proxy_fallback(p["proxy_fallback"] != false);
     w.set_parallel(p["batch_concurrency"].as_i64().unwrap_or(1).clamp(1, 3) as i32);
+    w.set_rate_concurrency(
+        p["rate_max_concurrency"]
+            .as_i64()
+            .unwrap_or(3)
+            .clamp(1, 8) as i32,
+    );
+    w.set_rate_interval(
+        format!(
+            "{:.2}",
+            p["rate_min_interval"].as_f64().unwrap_or(0.25).clamp(0.0, 3.0)
+        )
+        .into(),
+    );
     w.set_delay(
         p["fallback_first_token"]
             .as_i64()
@@ -85,6 +130,27 @@ fn restore(w: &Desktop, p: &Value, langs: &[Value]) {
     );
     w.set_endpoint(value(&p["fallback_api_base"]).into());
     w.set_custom(value(&p["fallback_model"]).into());
+    let hk = |key: &str, default: &str| {
+        let s = value(&p[key]).trim();
+        if s.is_empty() { default } else { s }.to_string()
+    };
+    w.set_shot_hotkey(hk("shot_hotkey", "Ctrl+Alt+F6").into());
+    w.set_popup_hotkey(hk("popup_hotkey", "Ctrl+Alt+F7").into());
+    w.set_popup_enabled(p["popup_enabled"] != false);
+    w.set_replace_hotkey(hk("replace_hotkey", "Ctrl+Alt+F8").into());
+    w.set_replace_enabled(p["replace_enabled"] != false);
+    w.set_show_hotkey(hk("show_hotkey", "Ctrl+Alt+F9").into());
+    if let Some(draft) = p["draft_text"].as_str()
+        && !draft.is_empty()
+    {
+        w.set_original(draft.into());
+    }
+    if let Some(inst) = p["draft_instruction"].as_str()
+        && !inst.is_empty()
+        && w.get_instruction().is_empty()
+    {
+        w.set_instruction(inst.into());
+    }
     #[cfg(windows)]
     if let Ok(cipher) = serde_json::from_value::<Vec<u8>>(p["native_dpapi"].clone())
         && let Ok(data) = platform::protect(&cipher, true)
@@ -92,6 +158,42 @@ fn restore(w: &Desktop, p: &Value, langs: &[Value]) {
     {
         w.set_secret(key.into());
     }
+}
+
+#[derive(Clone)]
+struct HotkeyConfig {
+    shot: String,
+    popup: String,
+    popup_enabled: bool,
+    replace: String,
+    replace_enabled: bool,
+    show: String,
+}
+
+impl HotkeyConfig {
+    fn from_ui(w: &Desktop) -> Self {
+        Self {
+            shot: w.get_shot_hotkey().to_string(),
+            popup: w.get_popup_hotkey().to_string(),
+            popup_enabled: w.get_popup_enabled(),
+            replace: w.get_replace_hotkey().to_string(),
+            replace_enabled: w.get_replace_enabled(),
+            show: w.get_show_hotkey().to_string(),
+        }
+    }
+}
+
+fn save_draft(ui: &Desktop, app: &App) {
+    let text: String = ui.get_original().chars().take(96_000).collect();
+    let instruction = ui.get_instruction().to_string();
+    let _guard = app.save.lock().unwrap();
+    let _ = profile::save(
+        &app.root,
+        &json!({
+            "draft_text": text,
+            "draft_instruction": instruction
+        }),
+    );
 }
 
 fn super_clipboard_external() -> bool {
@@ -159,7 +261,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     langs.extend(catalog["languages"].as_array().unwrap().iter().cloned());
     let engine = Arc::new(storage.join().map_err(|_| "存储初始化失败")??);
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(3)
+        .worker_threads(2)
         .enable_all()
         .build()?;
     let _runtime = runtime.enter();
@@ -167,7 +269,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let langs = Arc::new(langs);
     maintenance::bind(&w, app.clone(), langs.clone());
     w.set_languages(strings(langs.iter().map(|v| value(&v[1]).to_owned())));
+    w.set_data_dir(app.root.display().to_string().into());
     restore(&w, &app.settings, &langs);
+
+    // Debounced draft auto-save (500ms)
+    let draft_timer = std::rc::Rc::new(slint::Timer::default());
+    {
+        let timer = draft_timer.clone();
+        let weak = w.as_weak();
+        let draft_app = app.clone();
+        w.on_draft_dirty(move || {
+            let weak = weak.clone();
+            let draft_app = draft_app.clone();
+            timer.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_millis(500),
+                move || {
+                    if let Some(ui) = weak.upgrade() {
+                        save_draft(&ui, &draft_app);
+                    }
+                },
+            );
+        });
+    }
+
+    // Live glossary inflection preview
+    {
+        let weak = w.as_weak();
+        w.on_term_changed(move || {
+            if let Some(ui) = weak.upgrade() {
+                let term = ui.get_term();
+                let preview = if !ui.get_plural() && !ui.get_past() {
+                    String::new()
+                } else if let Some((pl, pa)) = index_core::store::forms(term.trim()) {
+                    let mut parts = Vec::new();
+                    if ui.get_plural() {
+                        parts.push(format!("复数: {pl}"));
+                    }
+                    if ui.get_past() {
+                        parts.push(format!("过去式: {pa}"));
+                    }
+                    parts.join(" · ")
+                } else if !term.trim().is_empty() {
+                    "（仅英文单词自动生成词形）".into()
+                } else {
+                    String::new()
+                };
+                ui.set_inflection_preview(preview.into());
+            }
+        });
+    }
+
+    // Dynamic hotkey channel
+    #[cfg(windows)]
+    let (hk_tx, hk_rx) = std::sync::mpsc::channel::<HotkeyConfig>();
+    #[cfg(windows)]
+    let _ = hk_tx.send(HotkeyConfig::from_ui(&w));
+
     let tray = Tray::new()?;
     let weak = w.as_weak();
     tray.on_restore(move || {
@@ -176,24 +334,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             w.window().set_minimized(false);
         }
     });
+    let weak = w.as_weak();
+    tray.on_selection(move || {
+        if let Some(w) = weak.upgrade()
+            && !w.get_busy()
+        {
+            w.invoke_action("selection".into());
+        }
+    });
+    let weak = w.as_weak();
+    tray.on_snip(move || {
+        if let Some(w) = weak.upgrade()
+            && !w.get_busy()
+        {
+            w.invoke_action("select".into());
+        }
+    });
+    let weak = w.as_weak();
+    tray.on_toggle_proxy(move || {
+        if let Some(w) = weak.upgrade() {
+            w.invoke_action("proxy".into());
+        }
+    });
     tray.on_exit_app(|| {
         let _ = slint::quit_event_loop();
     });
     let weak = w.as_weak();
+    let close_app = app.clone();
     w.window().on_close_requested(move || {
-        if let Some(w) = weak.upgrade()
-            && w.get_tray_hide()
-        {
-            if w.get_recording() {
-                w.invoke_action("captions".into());
+        if let Some(w) = weak.upgrade() {
+            save_draft(&w, &close_app);
+            if w.get_tray_hide() {
+                if w.get_recording() {
+                    w.invoke_action("captions".into());
+                }
+                close_app.engine.store.lock().unwrap().shrink_memory();
+                return slint::CloseRequestResponse::HideWindow;
             }
-            return slint::CloseRequestResponse::HideWindow;
         }
         let _ = slint::quit_event_loop();
         slint::CloseRequestResponse::HideWindow
     });
     let weak = w.as_weak();
     let service = app.clone();
+    #[cfg(windows)]
+    let hk_sender = hk_tx.clone();
     w.on_action(move |op| {
         if let Some(ui) = weak.upgrade() {
             if op == "swap" {
@@ -202,39 +387,157 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ui.set_dst(src);
                 return;
             }
-            if matches!(op.as_str(), "copy" | "copy-history" | "paste") {
-                use windows::ApplicationModel::DataTransfer::{Clipboard, DataPackage};
-                let result = if op == "paste" {
-                    Clipboard::GetContent()
-                        .and_then(|c| c.GetTextAsync()?.join())
-                        .map(|text| ui.set_original(text.to_string().into()))
-                } else {
-                    let text = if op == "copy" {
-                        ui.get_translated().to_string()
-                    } else {
-                        value(&service.rows.lock().unwrap()[ui.get_selected() as usize]["result"])
-                            .to_string()
-                    };
-                    DataPackage::new().and_then(|d| {
-                        d.SetText(&text.into())?;
-                        Clipboard::SetContent(&d)?;
-                        Clipboard::Flush()
-                    })
-                };
-                ui.set_status(
-                    result
-                        .map_or_else(|e| e.to_string(), |_| "剪贴板已更新 / Clipboard OK".into())
-                        .into(),
-                );
+            if op == "select-group" {
+                let idx = ui.get_glossary_group_index();
+                if idx >= 0
+                    && let Some(name) = slint::Model::row_data(&ui.get_glossary_groups(), idx as usize)
+                {
+                    ui.set_group_name(name);
+                }
                 return;
             }
-            if matches!(op.as_str(), "project" | "data-dir" | "releases") {
+            if op == "style-save" {
+                let name = ui.get_edit_style_name().trim().to_string();
+                let prompt = ui.get_edit_style_prompt().trim().to_string();
+                if name.is_empty() {
+                    ui.set_status("请填写风格名称 / Enter style name".into());
+                    return;
+                }
+                let _guard = service.save.lock().unwrap();
+                let mut prefs = profile::load(&service.root).unwrap_or_else(|_| json!({}));
+                let mut custom_styles: Vec<Value> = prefs["styles"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let id = format!(
+                    "custom-{}",
+                    name.chars()
+                        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+                        .collect::<String>()
+                );
+                if let Some(existing) = custom_styles.iter_mut().find(|v| v["name"] == name || v["id"] == id) {
+                    existing["name"] = json!(name);
+                    existing["text"] = json!(prompt);
+                } else {
+                    custom_styles.push(json!({"id": id, "name": name, "text": prompt}));
+                }
+                prefs["styles"] = json!(custom_styles);
+                prefs["active_style"] = json!(id);
+                if let Err(e) = profile::save(
+                    &service.root,
+                    &json!({"styles": prefs["styles"], "active_style": prefs["active_style"]}),
+                ) {
+                    ui.set_status(e.to_string().into());
+                    return;
+                }
+                reload_styles(&ui, &prefs);
+                ui.set_edit_style_name("".into());
+                ui.set_edit_style_prompt("".into());
+                ui.set_show_style_editor(false);
+                ui.set_status("自定义风格已保存 / Style saved".into());
+                return;
+            }
+            if op == "style-delete" {
+                let current_id = ui.get_style_id().to_string();
+                let builtin = self::catalog()["styles"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["id"] == current_id);
+                if builtin {
+                    ui.set_status("内置风格不可删除 / Built-in style cannot be deleted".into());
+                    return;
+                }
+                let _guard = service.save.lock().unwrap();
+                let mut prefs = profile::load(&service.root).unwrap_or_else(|_| json!({}));
+                let mut custom_styles: Vec<Value> = prefs["styles"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                custom_styles.retain(|v| v["id"] != current_id);
+                prefs["styles"] = json!(custom_styles);
+                prefs["active_style"] = json!("plain");
+                if let Err(e) = profile::save(
+                    &service.root,
+                    &json!({"styles": prefs["styles"], "active_style": "plain"}),
+                ) {
+                    ui.set_status(e.to_string().into());
+                    return;
+                }
+                reload_styles(&ui, &prefs);
+                ui.set_status("已删除自定义风格 / Style deleted".into());
+                return;
+            }
+            #[cfg(windows)]
+            if op == "apply-hotkeys" {
+                let cfg = HotkeyConfig::from_ui(&ui);
+                let _guard = service.save.lock().unwrap();
+                let _ = profile::save(
+                    &service.root,
+                    &json!({
+                        "shot_hotkey": cfg.shot,
+                        "popup_hotkey": cfg.popup,
+                        "popup_enabled": cfg.popup_enabled,
+                        "replace_hotkey": cfg.replace,
+                        "replace_enabled": cfg.replace_enabled,
+                        "show_hotkey": cfg.show,
+                    }),
+                );
+                let _ = hk_sender.send(cfg);
+                ui.set_status("已应用快捷键 / Hotkeys applied".into());
+                return;
+            }
+            if matches!(op.as_str(), "copy" | "copy-history" | "copy-proxy-url" | "paste") {
+                #[cfg(windows)]
+                {
+                    if op == "paste" && platform::clipboard_image_bmp().is_some() {
+                        if ui.get_model() == 3 {
+                            ui.set_status_kind(2);
+                            ui.set_status("长文模型不支持图片，请切换模型".into());
+                            return;
+                        }
+                        let command = Command::capture(&ui, "paste-image", &langs, &service);
+                        services::dispatch(service.clone(), &ui, command);
+                        return;
+                    }
+                    let result = if op == "paste" {
+                        platform::clipboard_text().map(|text| {
+                            ui.set_original(text.into());
+                            ui.invoke_draft_dirty();
+                        })
+                    } else {
+                        let text = if op == "copy" {
+                            ui.get_translated().to_string()
+                        } else if op == "copy-proxy-url" {
+                            format!("http://127.0.0.1:{}/v1", ui.get_port())
+                        } else {
+                            value(&service.rows.lock().unwrap()[ui.get_selected() as usize]["result"])
+                                .to_string()
+                        };
+                        platform::set_clipboard_text(&text)
+                    };
+                    match result {
+                        Ok(()) => {
+                            ui.set_status_kind(1);
+                            ui.set_status("剪贴板已更新 / Clipboard OK".into());
+                        }
+                        Err(e) => {
+                            ui.set_status_kind(2);
+                            ui.set_status(e.into());
+                        }
+                    }
+                }
+                return;
+            }
+            if matches!(op.as_str(), "project" | "data-dir" | "releases" | "gitee" | "service-home") {
                 let mut cmd = std::process::Command::new("explorer.exe");
                 match op.as_str() {
                     "project" => cmd.arg("https://github.com/4KAForever11/IndexTranslate-desktop"),
                     "releases" => {
                         cmd.arg("https://github.com/4KAForever11/IndexTranslate-desktop/releases")
                     }
+                    "gitee" => cmd.arg("https://gitee.com/Oceanforever11/IndexTranslate-desktop"),
+                    "service-home" => cmd.arg("https://index-translate.bilibili.com"),
                     _ => cmd.arg(&service.root),
                 };
                 if let Err(e) = cmd.spawn() {
@@ -242,11 +545,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return;
             }
-            if (op == "purge" || (op == "delete" && ui.get_page() == 3))
+            if (op == "purge" || op == "clear-jobs" || (op == "delete" && ui.get_page() == 3) || op == "ext-uninstall")
                 && rfd::MessageDialog::new()
                     .set_title("IndexTranslate")
                     .set_description(if op == "purge" {
                         "清空所有历史记录？ / Clear all history?"
+                    } else if op == "clear-jobs" {
+                        "清空全部批量任务及译文？ / Clear all batch jobs?"
+                    } else if op == "ext-uninstall" {
+                        "卸载所选扩展？ / Uninstall selected extension?"
                     } else {
                         "删除当前任务及译文？ / Delete job and translations?"
                     })
@@ -286,12 +593,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return;
             }
-            if op == "refresh" && !(1..=3).contains(&ui.get_page()) {
+            if op == "refresh" && !(1..=3).contains(&ui.get_page()) && ui.get_page() != 5 {
                 *service.rows.lock().unwrap() = Value::Null;
                 *service.jobs.lock().unwrap() = Value::Null;
                 ui.set_jobs(Default::default());
                 ui.set_preview(Default::default());
+                service.engine.store.lock().unwrap().shrink_memory();
                 return;
+            }
+            #[cfg(windows)]
+            if op == "save" {
+                let _ = hk_sender.send(HotkeyConfig::from_ui(&ui));
             }
             let command = Command::capture(&ui, op.as_str(), &langs, &service);
             services::dispatch(service.clone(), &ui, command);
@@ -345,36 +657,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let token = stop.clone();
         let thread = std::thread::spawn(move || {
             let signal = platform::signal(false).ok();
-            let mut keys = Vec::new();
-            for key in 0x75..=0x78 {
-                match if key == 0x78 {
-                    platform::Hotkey::register()
-                } else {
-                    platform::Hotkey::bind(key)
-                } {
-                    Ok(k) => keys.push(k),
-                    Err(_) => {
-                        let _ = weak.upgrade_in_event_loop(move |w| {
-                            w.set_status(format!("Ctrl+Alt+F{} 已被占用", key - 0x6f).into())
-                        });
+            let mut keys: Vec<platform::Hotkey> = Vec::new();
+            let apply_cfg = |cfg: HotkeyConfig, keys: &mut Vec<platform::Hotkey>| {
+                keys.clear();
+                let mut report = Vec::new();
+                let specs = [
+                    (1, "框选", true, cfg.shot),
+                    (2, "划词", cfg.popup_enabled, cfg.popup),
+                    (3, "替换", cfg.replace_enabled, cfg.replace),
+                    (4, "唤起", true, cfg.show),
+                ];
+                for (id, label, enabled, spec) in specs {
+                    if !enabled || spec.trim().is_empty() {
+                        continue;
+                    }
+                    match platform::parse_hotkey(&spec) {
+                        Ok((mods, vk, canonical)) => {
+                            match platform::Hotkey::bind_custom(id, mods, vk) {
+                                Ok(k) => {
+                                    keys.push(k);
+                                    report.push(format!("{label}:{canonical}"));
+                                }
+                                Err(_) => report.push(format!("{label}:{canonical}(已占用)")),
+                            }
+                        }
+                        Err(e) => report.push(format!("{label}:无效({e})")),
                     }
                 }
-            }
+                let text = report.join("  ");
+                let _ = weak.upgrade_in_event_loop(move |w| w.set_hotkey_status(text.into()));
+            };
             while !token.is_cancelled() {
+                while let Ok(cfg) = hk_rx.try_recv() {
+                    apply_cfg(cfg, &mut keys);
+                }
                 let key = if signal.as_ref().is_some_and(|s| s.raised()) {
-                    Some(0x78)
+                    Some(4)
                 } else {
                     platform::Hotkey::pressed()
                 };
                 if let Some(k) = key {
                     let _ = weak.upgrade_in_event_loop(move |w| {
-                        if k == 0x78 {
+                        if k == 4 {
                             let _ = w.show();
                             w.window().set_minimized(false);
                         } else if !w.get_busy() {
-                            w.invoke_action(if k == 0x75 {
+                            w.invoke_action(if k == 1 {
                                 "select".into()
-                            } else if k == 0x76 {
+                            } else if k == 2 {
                                 "selection".into()
                             } else {
                                 "replace".into()
@@ -454,17 +784,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         );
     }
+    #[cfg(windows)]
+    let (drop_tx, drop_rx) = std::sync::mpsc::channel::<Vec<PathBuf>>();
     let mut popup: Option<view::FloatView> = None;
     let weak = w.as_weak();
     let timer = slint::Timer::default();
     let mut last = slint::SharedString::default();
     let mut shown = false;
     let mut clipboard = None;
+    let drop_app = shutdown.clone();
     timer.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(100),
         move || {
             if let Some(ui) = weak.upgrade() {
+                #[cfg(windows)]
+                if let Ok(paths) = drop_rx.try_recv()
+                    && !paths.is_empty()
+                    && !ui.get_busy()
+                {
+                    *drop_app.dropped.lock().unwrap() = paths;
+                    ui.invoke_action("drop-import".into());
+                }
                 if ui.get_monitoring() && ui.get_page() == 0 {
                     let sequence = platform::clipboard_sequence();
                     if clipboard
@@ -481,7 +822,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     clipboard = None;
                 }
-                if ui.get_floating() && ui.get_quick() {
+                if ui.get_floating() && ui.get_quick() && ui.get_capture_target() == 0 {
                     if popup.is_none() {
                         let Ok(float) = view::FloatView::new() else {
                             return;
@@ -493,9 +834,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             slint::CloseRequestResponse::HideWindow
                         });
+                        let owner_copy = ui.as_weak();
+                        float.on_copy_result(move || {
+                            if let Some(ui) = owner_copy.upgrade() {
+                                ui.invoke_action("copy".into());
+                            }
+                        });
+                        let owner_open = ui.as_weak();
+                        float.on_open_main(move || {
+                            if let Some(ui) = owner_open.upgrade() {
+                                ui.set_quick(false);
+                                let _ = ui.show();
+                                ui.window().set_minimized(false);
+                            }
+                        });
                         popup = Some(float);
                     }
                     let float = popup.as_ref().unwrap();
+                    float.set_dark(ui.get_dark());
+                    float.set_status(ui.get_status());
                     let text = if ui.get_translated().is_empty() {
                         ui.get_status()
                     } else {
@@ -530,6 +887,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     w.show()?;
+    #[cfg(windows)]
+    if !platform::install_file_drop(drop_tx.clone()) {
+        slint::Timer::single_shot(Duration::from_millis(250), move || {
+            let _ = platform::install_file_drop(drop_tx);
+        });
+    }
     if env::args().any(|s| s == "--update-failed") {
         w.set_status("更新未完成，已恢复旧版".into())
     }
@@ -553,6 +916,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     let result = slint::run_event_loop_until_quit();
+    save_draft(&w, &shutdown);
     #[cfg(windows)]
     {
         hotkey.0.cancel();

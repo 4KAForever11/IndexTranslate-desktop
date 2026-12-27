@@ -352,8 +352,8 @@ mod tests {
     const EMPTY: &[u8] = br#"{"version":1,"records":[]}"#;
     #[test]
     fn two_devices_repeat_delete_restore() -> Result<()> {
-        let a = tempfile::tempdir()?;
-        let b = tempfile::tempdir()?;
+        let a = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let b = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
         let (pa, pb) = (a.path(), b.path());
         let mut one = Store::open(Some(pa))?;
         let mut two = Store::open(Some(pb))?;
@@ -396,7 +396,7 @@ mod tests {
     }
     #[test]
     fn reject_unknown_and_stale() -> Result<()> {
-        let d = tempfile::tempdir()?;
+        let d = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
         let mut store = Store::open(Some(d.path()))?;
         let mut data = json!({"version":1,"records":[{"kind":"pref","key":"theme","updated_at":42,"uuid":"x","deleted":false,"data":{"key":"native_startup","value":true}}]});
         assert!(

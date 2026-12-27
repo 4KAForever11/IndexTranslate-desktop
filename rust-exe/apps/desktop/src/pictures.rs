@@ -31,6 +31,43 @@ fn natural(name: &str) -> String {
     }
     key
 }
+pub fn from_dynamic(img: &DynamicImage, label: &str) -> Result<Value, String> {
+    Ok(json!({
+        "label": label,
+        "file": label,
+        "image": jpeg(img, 1920)?,
+        "meta": { "thumb": jpeg(img, 240)? }
+    }))
+}
+
+pub fn from_url(url: &str) -> Result<Value, String> {
+    use std::io::Read;
+    let trimmed = url.trim();
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "无效的图片链接")?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("仅支持 http/https 图片链接".into());
+    }
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    client
+        .get(parsed)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("图片下载失败: {}", e.without_url()))?
+        .take(16 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err("远程图片超过 16 MiB".into());
+    }
+    let img = image::load_from_memory(&bytes).map_err(|e| format!("无法解码图片: {e}"))?;
+    from_dynamic(&img, "url-image")
+}
+
 pub fn read(mut paths: Vec<PathBuf>) -> Result<Vec<Value>, String> {
     paths.sort_by_cached_key(|p| natural(&p.file_name().unwrap_or_default().to_string_lossy()));
     let mut items = Vec::new();
@@ -43,7 +80,7 @@ pub fn read(mut paths: Vec<PathBuf>) -> Result<Vec<Value>, String> {
         limits.max_image_height = Some(16384);
         reader.limits(limits);
         let img = reader.decode().map_err(|e| format!("{name} · {e}"))?;
-        items.push(json!({"label":name,"file":name,"image":jpeg(&img,1920)?,"meta":{"thumb":jpeg(&img,240)?}}));
+        items.push(from_dynamic(&img, &name)?);
     }
     Ok(items)
 }

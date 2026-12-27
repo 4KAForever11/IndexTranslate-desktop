@@ -58,14 +58,19 @@ fn parse(v: &Value, base: &str) -> Result<Option<Release>> {
         hash,
     }))
 }
-pub fn check() -> Result<Option<Release>> {
+pub fn check_from(source: &str) -> Result<Option<Release>> {
     let client = Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()?;
+    let pairs: Vec<(&str, &str)> = match source {
+        "github" => vec![(SOURCES[0], GH)],
+        "gitee" => vec![(SOURCES[1], GT)],
+        _ => vec![(SOURCES[0], GH), (SOURCES[1], GT)],
+    };
     let mut errors = vec![];
-    for (url, base) in SOURCES.into_iter().zip([GH, GT]) {
+    for (url, base) in pairs {
         let get = || -> Result<_> {
             let res = client.get(url).send()?.error_for_status()?;
             parse(&serde_json::from_reader(res.take(512 * 1024))?, base)
@@ -228,7 +233,7 @@ mod tests {
     }
     #[test]
     fn integrity_and_rollback() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
         let dest = root.path().join("index-native.exe");
         let dir = tempfile::tempdir_in(root.path())?;
         fs::write(&dest, "old")?;
