@@ -1,4 +1,8 @@
-# IndexTranslate Rust 1.0.1 · Windows x64
+# IndexTranslate Rust 1.1.0 · Windows x64
+
+**扫描件和图文混排**。默认按页提取文字，无可用文字的页面用本机 Windows OCR 识别。需要保留双栏、图表和背景时，在批量或 PDF 长文页先打开“导入保留版式 (OCR)”再选文件。此模式所有页面按识别框分段，需要安装相应的系统 OCR 语言包。导出时保留原文件及路径，双语模式按原页和译页交替输出。译文按白底覆盖，长句会压缩，底层原文仍可提取，不能用于脱敏。复杂跨栏、手写和低清扫描请逐段校对。
+
+**扩展**。在扩展中心点击“获取官方目录”后选择安装。Whisper 用于 Rust 原生版，标注“仅 2.x”的包只下载校验并解包到扩展目录，Rust 不加载旧版插件代码。
 
 Windows x64。解压后运行 `index-native.exe`。程序使用单独的 `%LOCALAPPDATA%\IndexTranslateRustPreview` 目录，默认不读取旧版账号和数据库（可通过 `--legacy-profile` 或 `INDEX_TRANSLATE_HOME` 指定）。请保留 EXE 文件名，自动更新依赖它。退出时如已开启关闭到托盘，从托盘菜单退出。移除程序前请关闭开机自启，退出后删除解压目录即可，个人数据会保留。
 

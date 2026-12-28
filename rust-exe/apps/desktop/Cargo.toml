@@ -24,7 +24,7 @@ serde.workspace = true
 zip = {version="4", default-features=false, features=["deflate"]}
 reqwest = {version="0.12", features=["blocking"]}
 lopdf = {version="0.42",default-features=false}
-windows = { version = "0.62", features = ["Foundation","Foundation_Collections","Media_Ocr","Globalization","Graphics_Imaging","Storage","Storage_Streams","ApplicationModel_DataTransfer","Win32_System_Com","Win32_UI_Accessibility"] }
+windows = { version = "0.62", features = ["Data_Pdf","Foundation","Foundation_Collections","Media_Ocr","Globalization","Graphics_Imaging","Storage","Storage_Streams","ApplicationModel_DataTransfer","Win32_System_Com","Win32_UI_Accessibility"] }
 rfd = "0.17"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }

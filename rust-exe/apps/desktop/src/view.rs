@@ -362,6 +362,7 @@ slint::slint! {
         in-out property <[string]> glossary-groups;
         in-out property <int> glossary-group-index;
         in-out property <int> batch-filter;
+        in-out property <bool> preserve-layout;
         in-out property <bool> streaming;
         in-out property <bool> glossary-on;
         in-out property <image> picture;
@@ -409,6 +410,8 @@ slint::slint! {
         // Extensions manager
         in-out property <[string]> ext-rows;
         in-out property <int> ext-selected: -1;
+        in-out property <[string]> remote-rows;
+        in-out property <int> remote-index: -1;
         in-out property <string> preflight-report;
 
         // Appearance, translation & proxy settings
@@ -719,6 +722,12 @@ slint::slint! {
                             Text {
                                 text: root.tr("PDF 解析、本地 OCR 截屏与 Whisper 语音识别均在独立子进程中隔离运行，崩溃不影响主程序。", "PDF, Windows OCR and Whisper ASR run in isolated child processes.");
                                 font-size: 12px; color: Theme.muted;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Button { text: root.tr("获取官方目录", "Load catalog"); enabled: !root.busy; clicked => {root.action("catalog");} }
+                                ComboBox { model: root.remote-rows; current-index <=> root.remote-index; enabled: !root.busy; }
+                                Button { text: root.tr("安装 / 更新", "Install / Update"); enabled: !root.busy && root.remote-index >= 0; clicked => {root.action("catalog-install");} }
                             }
                             Card {
                                 VerticalLayout {
@@ -1072,6 +1081,7 @@ slint::slint! {
                         Text { text: root.pdf-mode ? root.tr("PDF 长文翻译", "PDF Long Text") : root.tr("批量工作台", "Batch Workbench"); font-size: 18px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
                         Rectangle { horizontal-stretch: 1; }
                         Button { text: root.pdf-mode ? root.tr("+ 打开 PDF", "+ Open PDF") : root.tr("+ 添加文件", "+ Add files"); primary: true; enabled: !root.busy; clicked => { root.action(root.pdf-mode ? "pdf-import" : "import"); } }
+                        FluentSwitch { label: root.tr("导入保留版式 (OCR)", "Layout OCR"); checked <=> root.preserve-layout; enabled: !root.busy; }
                         if !root.pdf-mode : Button { text: root.tr("+ 添加文件夹", "+ Add folder"); enabled: !root.busy; clicked => { root.action("import-folder"); } }
                         if !root.pdf-mode : Button { text: root.tr("删除任务", "Delete job"); enabled: !root.busy && root.job-id != ""; clicked => { root.action("delete"); } }
                         if !root.pdf-mode : Button { text: root.tr("清空队列", "Clear all"); enabled: !root.busy; clicked => { root.action("clear-jobs"); } }

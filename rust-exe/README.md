@@ -1,6 +1,6 @@
-# IndexTranslate Rust 1.0.1
+# IndexTranslate Rust 1.1.0
 
-[下载 Slint 原生正式版](https://github.com/4KAForever11/IndexTranslate-desktop/releases/tag/rust-v1.0.1)。Tauri 兼容版仍用于开发验证。两个 Windows 桌面入口共用 Rust 翻译引擎、SQLite 数据层、批量任务队列和 Axum 代理，默认各用独立数据目录。仓库根目录仍保留 Python 2.x。
+[下载 Slint 原生正式版](https://github.com/4KAForever11/IndexTranslate-desktop/releases/tag/rust-v1.1.0)。Tauri 兼容版仍用于开发验证。两个 Windows 桌面入口共用 Rust 翻译引擎、SQLite 数据层、批量任务队列和 Axum 代理，默认各用独立数据目录。仓库根目录仍保留 Python 2.x。
 
 | 入口 | 适合验证 | 可执行文件 |
 | --- | --- | --- |

@@ -4,11 +4,13 @@ mod captions;
 mod extensions;
 #[cfg(windows)]
 mod hotkeys;
+mod layout;
 mod maintenance;
 mod pdf;
 mod pictures;
 #[cfg(windows)]
 mod platform;
+mod remote;
 mod review;
 mod services;
 mod snip;
@@ -907,10 +909,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(path) = env::var_os("INDEX_NATIVE_READY") {
         slint::Timer::single_shot(Duration::from_millis(500), move || {
+            let path = PathBuf::from(path);
             let _ = fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
-                .open(path);
+                .open(&path);
+            if let Some(dir) = path.parent()
+                && path.file_name().is_some_and(|n| n == "ready")
+                && dir
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(".index-update-"))
+                && env::current_exe()
+                    .ok()
+                    .is_some_and(|p| p.parent() == dir.parent())
+            {
+                let dir = dir.to_owned();
+                slint::Timer::single_shot(Duration::from_secs(5), move || {
+                    if fs::remove_file(dir.join("updater.exe")).is_ok() {
+                        for file in ["payload", "previous.exe", "ready"] {
+                            let _ = fs::remove_file(dir.join(file));
+                        }
+                        let _ = fs::remove_dir(dir);
+                    }
+                });
+            }
         });
     }
     if !testing {

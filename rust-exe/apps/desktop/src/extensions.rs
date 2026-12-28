@@ -28,16 +28,7 @@ fn ocr(path: &Path) -> windows::core::Result<String> {
     Ok(join_cjk(&text))
 }
 
-fn pdf(path: &Path) -> lopdf::Result<String> {
-    let doc = lopdf::Document::load(path)?;
-    let pages = doc
-        .get_pages()
-        .keys()
-        .map(|page| doc.extract_text(&[*page]))
-        .collect::<lopdf::Result<Vec<_>>>()?;
-    Ok(pages.join("\x0c"))
-}
-fn join_cjk(text: &str) -> String {
+pub fn join_cjk(text: &str) -> String {
     let is_han = |c: char| ('一'..='鿿').contains(&c);
     let mut chars = text.chars().peekable();
     let mut result = String::new();
@@ -64,7 +55,9 @@ pub fn worker() -> Result<(), Box<dyn std::error::Error>> {
     }
     let path = Path::new(&args[3]);
     let result = match args[2].to_str() {
-        Some("pdf") => pdf(path).map_err(|e| e.to_string()),
+        Some(kind @ ("pdf" | "layout")) => {
+            super::layout::extract(path, kind == "layout").map_err(|e| e.to_string())
+        }
         Some("ocr") => ocr(path).map_err(|e| e.to_string()),
         _ => Err("unsupported worker".into()),
     };
@@ -141,7 +134,13 @@ pub fn read_cancel(
             let _ = process.wait();
             return Err("已停止".into());
         }
-        if start.elapsed() > Duration::from_secs(if kind == "asr" { 600 } else { 90 }) {
+        if start.elapsed()
+            > Duration::from_secs(if matches!(kind, "pdf" | "layout" | "asr") {
+                600
+            } else {
+                90
+            })
+        {
             let _ = process.kill();
             let _ = process.wait();
             return Err(format!("{kind} 超时"));
@@ -295,7 +294,8 @@ fn scan_dir(dir: &Path, origin: &str, disabled: &[String], out: &mut Vec<Value>)
                 v["description"].as_str().unwrap_or("").to_string(),
             )
         } else if folder == "whisper-1.7.6" {
-            let ready = path.join("whisper-cli.exe").is_file() && path.join("ggml-model.bin").is_file();
+            let ready =
+                path.join("whisper-cli.exe").is_file() && path.join("ggml-model.bin").is_file();
             (
                 "whisper-1.7.6".into(),
                 "Whisper ASR 运行时".into(),
@@ -354,6 +354,13 @@ fn safe_rel_path(name: &str) -> Result<std::path::PathBuf, String> {
 
 /// Install a local `.zip` extension package containing `manifest.json` with path-traversal protection.
 pub fn install_zip(root: &Path, zip_path: &Path) -> Result<String, String> {
+    install_checked(root, zip_path, None)
+}
+pub fn install_checked(
+    root: &Path,
+    zip_path: &Path,
+    expected: Option<&Value>,
+) -> Result<String, String> {
     let meta = fs::metadata(zip_path).map_err(|e| e.to_string())?;
     if meta.len() > 250 * 1024 * 1024 {
         return Err("扩展包超过 250 MB".into());
@@ -407,21 +414,43 @@ pub fn install_zip(root: &Path, zip_path: &Path) -> Result<String, String> {
         .map(str::trim)
         .filter(|s| {
             !s.is_empty()
+                && !s.starts_with('.')
+                && !s.ends_with('.')
+                && !s.contains("..")
                 && s.chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         })
         .ok_or("manifest.json 缺少合法的 id")?;
     let name = manifest["name"].as_str().unwrap_or(id).to_string();
-    let target = ext_root.join(id);
-    if target.exists() {
-        fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
+    if let Some(e) = expected
+        && (e["id"] != id || e["version"] != manifest["version"])
+    {
+        return Err("扩展身份或版本与目录不一致".into());
     }
-    fs::rename(&content_dir, &target).map_err(|e| e.to_string())?;
+    let target = ext_root.join(id);
+    let backup = tempfile::tempdir_in(&ext_root).map_err(|e| e.to_string())?;
+    let old = backup.path().join("previous");
+    if target.exists() {
+        fs::rename(&target, &old).map_err(|e| e.to_string())?;
+    }
+    if let Err(e) = fs::rename(&content_dir, &target) {
+        if old.exists() && fs::rename(&old, &target).is_err() {
+            return Err(format!("安装失败，备份位于 {}", backup.keep().display()));
+        }
+        return Err(e.to_string());
+    }
     Ok(name)
 }
 
 pub fn uninstall(root: &Path, id: &str) -> Result<(), String> {
-    if id.is_empty() || id.contains("..") || id.contains('/') || id.contains('\\') {
+    if id.is_empty()
+        || id.starts_with('.')
+        || id.ends_with('.')
+        || id.contains("..")
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
         return Err("无效扩展 ID".into());
     }
     let target = root.join("extensions").join(id);
@@ -435,9 +464,7 @@ pub fn uninstall(root: &Path, id: &str) -> Result<(), String> {
 pub fn preflight(root: &Path) -> String {
     let mut lines = Vec::new();
     let ext_dir = root.join("extensions");
-    match fs::create_dir_all(&ext_dir)
-        .and_then(|_| tempfile::NamedTempFile::new_in(&ext_dir))
-    {
+    match fs::create_dir_all(&ext_dir).and_then(|_| tempfile::NamedTempFile::new_in(&ext_dir)) {
         Ok(_) => lines.push(format!("[OK] 扩展目录可写: {}", ext_dir.display())),
         Err(e) => lines.push(format!("[FAIL] 扩展目录不可写: {e}")),
     }
@@ -489,7 +516,10 @@ pub fn preflight(root: &Path) -> String {
                         start.elapsed().as_millis()
                     ));
                 }
-                Ok(res) => lines.push(format!("[WARN] 镜像 {label}: HTTP {}", res.status().as_u16())),
+                Ok(res) => lines.push(format!(
+                    "[WARN] 镜像 {label}: HTTP {}",
+                    res.status().as_u16()
+                )),
                 Err(e) => lines.push(format!("[FAIL] 镜像 {label}: {}", e.without_url())),
             }
         }
@@ -521,13 +551,20 @@ fn zip_install_and_path_traversal_guard() {
         let mut z = zip::ZipWriter::new(fs::File::create(&good_zip).unwrap());
         let opts = zip::write::SimpleFileOptions::default();
         z.start_file("demo-ext/manifest.json", opts).unwrap();
-        z.write_all(br#"{"id":"demo-ext","name":"Demo Ext","version":"1.0.0","description":"Test"}"#).unwrap();
+        z.write_all(
+            br#"{"id":"demo-ext","name":"Demo Ext","version":"1.0.0","description":"Test"}"#,
+        )
+        .unwrap();
         z.finish().unwrap();
     }
     let name = install_zip(tmp.path(), &good_zip).unwrap();
     assert_eq!(name, "Demo Ext");
     let listed = list(tmp.path(), &[]);
-    assert!(listed.iter().any(|v| v["id"] == "demo-ext" && v["enabled"] == true));
+    assert!(
+        listed
+            .iter()
+            .any(|v| v["id"] == "demo-ext" && v["enabled"] == true)
+    );
     uninstall(tmp.path(), "demo-ext").unwrap();
     assert!(!tmp.path().join("extensions/demo-ext").exists());
 }

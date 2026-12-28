@@ -9,19 +9,7 @@ use serde_json::Value;
 pub fn render(rows: &[Value], dual: bool) -> lopdf::Result<Vec<u8>> {
     let mut doc = Document::with_version("1.5");
     let pages = doc.new_object_id();
-    let descriptor = doc.add_object(dictionary! {
-        "Type"=>"FontDescriptor","FontName"=>"STSong-Light","Flags"=>4,
-        "FontBBox"=>vec![(-200).into(),(-200).into(),1200.into(),1200.into()],
-        "ItalicAngle"=>0,"Ascent"=>1000,"Descent"=>-200,"StemV"=>80,"CapHeight"=>700
-    });
-    let cid=doc.add_object(dictionary!{
- "Type"=>"Font","Subtype"=>"CIDFontType0","BaseFont"=>"STSong-Light",
- "FontDescriptor"=>descriptor,"CIDSystemInfo"=>dictionary!{"Registry"=>Object::string_literal("Adobe"),"Ordering"=>Object::string_literal("GB1"),"Supplement"=>5}
- });
-    let font = doc.add_object(
-        dictionary! {"Type"=>"Font","Subtype"=>"Type0","BaseFont"=>"STSong-Light",
-        "Encoding"=>"UniGB-UTF16-H","DescendantFonts"=>vec![cid.into()]},
-    );
+    let font = add_font(&mut doc);
     let mut lines = vec![];
     for row in rows {
         let src = super::value(&row["text"]);
@@ -97,4 +85,20 @@ fn bilingual_roundtrip() {
         assert!(text.contains("中文测试"), "{text:?}");
         assert_eq!(text.contains("Hello Windows"), dual);
     }
+}
+
+pub fn add_font(doc: &mut Document) -> lopdf::ObjectId {
+    let descriptor = doc.add_object(dictionary! {
+        "Type"=>"FontDescriptor","FontName"=>"STSong-Light","Flags"=>4,
+        "FontBBox"=>vec![(-200).into(),(-200).into(),1200.into(),1200.into()],
+        "ItalicAngle"=>0,"Ascent"=>1000,"Descent"=>-200,"StemV"=>80,"CapHeight"=>700
+    });
+    let cid=doc.add_object(dictionary!{
+ "Type"=>"Font","Subtype"=>"CIDFontType0","BaseFont"=>"STSong-Light",
+ "FontDescriptor"=>descriptor,"CIDSystemInfo"=>dictionary!{"Registry"=>Object::string_literal("Adobe"),"Ordering"=>Object::string_literal("GB1"),"Supplement"=>5}
+ });
+    doc.add_object(
+        dictionary! {"Type"=>"Font","Subtype"=>"Type0","BaseFont"=>"STSong-Light",
+        "Encoding"=>"UniGB-UTF16-H","DescendantFonts"=>vec![cid.into()]},
+    )
 }

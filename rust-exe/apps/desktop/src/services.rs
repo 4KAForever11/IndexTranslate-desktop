@@ -24,6 +24,7 @@ pub struct App {
     pub rows: Mutex<Value>,
     pub jobs: Mutex<Value>,
     pub extensions: Mutex<Vec<Value>>,
+    remote: Mutex<Vec<Value>>,
     pub dropped: Mutex<Vec<PathBuf>>,
     queue: batch::Queue,
     server: proxy::Server,
@@ -41,6 +42,7 @@ impl App {
             rows: Mutex::default(),
             jobs: Mutex::default(),
             extensions: Mutex::default(),
+            remote: Mutex::default(),
             dropped: Mutex::default(),
             queue: Default::default(),
             server: Default::default(),
@@ -70,11 +72,13 @@ pub struct Command {
     request: Request,
     settings: Value,
     pdf_mode: bool,
+    layout: bool,
     plural: bool,
     past: bool,
     batch_filter: i32,
     image_url: String,
     ext_selected: i32,
+    remote_index: i32,
     job: String,
     selected: Value,
     keyword: String,
@@ -142,7 +146,11 @@ impl Command {
             history_limit: Some(w.get_keep_history().clamp(0, 5000) as u32),
             fallback: w.get_fallback(),
             first_seconds: w.get_delay() as u64,
-            batch_concurrency: Some(if w.get_pdf_mode() { 1 } else { w.get_parallel() as usize }),
+            batch_concurrency: Some(if w.get_pdf_mode() {
+                1
+            } else {
+                w.get_parallel() as usize
+            }),
             temperature: w
                 .get_temperature()
                 .trim()
@@ -226,11 +234,13 @@ impl Command {
             op: op.into(),
             page: w.get_page(),
             pdf_mode: w.get_pdf_mode(),
+            layout: w.get_preserve_layout(),
             plural: w.get_plural(),
             past: w.get_past(),
             batch_filter: w.get_batch_filter(),
             image_url: w.get_image_url().to_string(),
             ext_selected: w.get_ext_selected(),
+            remote_index: w.get_remote_index(),
             history_page: w.get_history_page().max(0) as u32,
             request,
             settings,
@@ -339,6 +349,18 @@ fn save_document(snapshot: &Value, dual: bool) -> Result<(), String> {
         .ok_or("请选择任务")?;
     let kind = value(&job["kind"]);
     if kind == "pdf" {
+        if let Ok(info) = serde_json::from_str::<Value>(value(&snapshot["original"]))
+            && info["layout"] == 1
+            && snapshot["items"][0]["meta"]["rect"].is_array()
+        {
+            let bytes = super::layout::render(
+                &info,
+                snapshot["items"].as_array().ok_or("任务缺少分段")?,
+                dual,
+            )
+            .map_err(err)?;
+            return save_bytes("pdf", &bytes);
+        }
         let bytes = super::pdf::render(snapshot["items"].as_array().ok_or("任务缺少分段")?, dual)
             .map_err(err)?;
         return save_bytes("pdf", &bytes);
@@ -428,7 +450,12 @@ fn collect_paths(roots: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
-async fn import_paths(app: &App, r: &Request, raw_paths: Vec<PathBuf>) -> Result<String, String> {
+async fn import_paths(
+    app: &App,
+    r: &Request,
+    raw_paths: Vec<PathBuf>,
+    layout: bool,
+) -> Result<String, String> {
     let paths = tokio::task::spawn_blocking(move || collect_paths(raw_paths))
         .await
         .map_err(err)?;
@@ -458,6 +485,12 @@ async fn import_paths(app: &App, r: &Request, raw_paths: Vec<PathBuf>) -> Result
         let (original, items) = tokio::task::spawn_blocking(move || {
             if fs::metadata(&path).map_err(err)?.len() > 32 * 1024 * 1024 {
                 return Err("文件超过 32 MB".to_owned());
+            }
+            if layout && matches!(format, Format::PdfText) {
+                let info = super::layout::source(&path).map_err(err)?;
+                let data = super::extensions::read("layout", &path, &root)?;
+                let rows = serde_json::from_str::<Vec<Value>>(&data).map_err(err)?;
+                return Ok((info, rows));
             }
             let text = if matches!(format, Format::PdfText) {
                 super::extensions::read("pdf", &path, &root)?
@@ -490,7 +523,13 @@ async fn import_paths(app: &App, r: &Request, raw_paths: Vec<PathBuf>) -> Result
     Ok(id)
 }
 
-async fn import_files(app: &App, r: &Request, pdf: bool, folder: bool) -> Result<String, String> {
+async fn import_files(
+    app: &App,
+    r: &Request,
+    pdf: bool,
+    folder: bool,
+    layout: bool,
+) -> Result<String, String> {
     let paths = tokio::task::spawn_blocking(move || {
         if folder {
             return rfd::FileDialog::new().pick_folder().map(|p| vec![p]);
@@ -513,7 +552,7 @@ async fn import_files(app: &App, r: &Request, pdf: bool, folder: bool) -> Result
     .await
     .map_err(err)?
     .unwrap_or_default();
-    import_paths(app, r, paths).await
+    import_paths(app, r, paths, layout).await
 }
 
 async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, String> {
@@ -521,8 +560,7 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
     match op {
         "paste-image" => {
             let item = tokio::task::spawn_blocking(|| -> Result<_, String> {
-                let bmp = super::platform::clipboard_image_bmp()
-                    .ok_or("剪贴板中没有图片")?;
+                let bmp = super::platform::clipboard_image_bmp().ok_or("剪贴板中没有图片")?;
                 let img = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
                     .map_err(|e| format!("无法解码剪贴板图片: {e}"))?;
                 super::pictures::from_dynamic(&img, "clipboard.png")
@@ -583,7 +621,10 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                     }
                     return Ok(json!({"status": "已拖入图片 / Image dropped"}));
                 }
-                if first.is_file() && dropped.len() == 1 && matches!(ext.as_str(), "txt" | "md" | "srt" | "vtt" | "json") {
+                if first.is_file()
+                    && dropped.len() == 1
+                    && matches!(ext.as_str(), "txt" | "md" | "srt" | "vtt" | "json")
+                {
                     let path = first.clone();
                     let text = tokio::task::spawn_blocking(move || {
                         if fs::metadata(&path).map_err(err)?.len() > 4 * 1024 * 1024 {
@@ -598,7 +639,7 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                     }
                 }
                 // Multiple files or folder dropped on Translate page -> import to Batch!
-                let id = import_paths(app, &c.request, dropped).await?;
+                let id = import_paths(app, &c.request, dropped, c.layout).await?;
                 if !id.is_empty() {
                     let _ = ui.upgrade_in_event_loop(move |w| {
                         w.set_pdf_mode(false);
@@ -639,7 +680,11 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                     .iter()
                     .any(|g| g[0] == group)
                 {
-                    store.edit(Edit::Create { name: group.clone() }).map_err(err)?;
+                    store
+                        .edit(Edit::Create {
+                            name: group.clone(),
+                        })
+                        .map_err(err)?;
                 }
                 store
                     .edit(Edit::Save {
@@ -662,16 +707,12 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                     c.request.model = LONG.into();
                     c.request.custom = false;
                 }
-                let id = import_paths(app, &c.request, dropped).await?;
+                let id = import_paths(app, &c.request, dropped, c.layout).await?;
                 if !id.is_empty() {
                     c.job = id;
                 }
-                let mut data = batch::jobs(
-                    &app.engine,
-                    &app.queue,
-                    json!({"op":"list","id":c.job}),
-                )
-                .await?;
+                let mut data =
+                    batch::jobs(&app.engine, &app.queue, json!({"op":"list","id":c.job})).await?;
                 if c.pdf_mode {
                     data["jobs"]
                         .as_array_mut()
@@ -681,6 +722,52 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                 return Ok(data);
             }
             return Ok(Value::Null);
+        }
+        "catalog" => {
+            let entries = tokio::task::spawn_blocking(|| super::remote::fetch().map_err(err))
+                .await
+                .map_err(err)??;
+            let mut labels = vec!["Whisper 1.7.6 · Rust".to_string()];
+            labels.extend(entries.iter().map(|e| {
+                format!(
+                    "{} v{} · {} MB · 仅 2.x",
+                    value(&e["name"]),
+                    value(&e["version"]),
+                    e["size"].as_u64().unwrap_or(0) / 1_000_000
+                )
+            }));
+            *app.remote.lock().unwrap() = entries;
+            let _ = ui.upgrade_in_event_loop(move |w| {
+                w.set_remote_rows(strings(labels));
+                w.set_remote_index(0);
+            });
+            return Ok(json!({"status":"官方目录已加载 / Catalog loaded"}));
+        }
+        "catalog-install" => {
+            let root = app.root.clone();
+            let selected = c.remote_index;
+            let entry = app
+                .remote
+                .lock()
+                .unwrap()
+                .get((selected - 1) as usize)
+                .cloned();
+            let name = tokio::task::spawn_blocking(move || -> Result<String, String> {
+                if selected == 0 {
+                    if !root
+                        .join("extensions/whisper-1.7.6/ggml-model.bin")
+                        .is_file()
+                    {
+                        super::extensions::install(&root).map_err(err)?;
+                    }
+                    return Ok("Whisper".into());
+                }
+                super::remote::download(&root, &entry.ok_or("请选择扩展")?).map_err(err)
+            })
+            .await
+            .map_err(err)??;
+            let _ = ui.upgrade_in_event_loop(|w| w.invoke_action("refresh".into()));
+            return Ok(json!({"status":format!("已安装 / Installed · {name}")}));
         }
         "ext-install-zip" => {
             let root = app.root.clone();
@@ -712,7 +799,10 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
         "ext-update-all" => {
             let root = app.root.clone();
             let report = tokio::task::spawn_blocking(move || -> Result<String, String> {
-                if !root.join("extensions/whisper-1.7.6/ggml-model.bin").is_file() {
+                if !root
+                    .join("extensions/whisper-1.7.6/ggml-model.bin")
+                    .is_file()
+                {
                     super::extensions::install(&root).map_err(err)?;
                 }
                 Ok(super::extensions::preflight(&root))
@@ -982,9 +1072,10 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                     .and_then(|p| serde_json::from_value(p["disabled_extensions"].clone()).ok())
                     .unwrap_or_default()
             };
-            let list = tokio::task::spawn_blocking(move || super::extensions::list(&root, &disabled))
-                .await
-                .map_err(err)?;
+            let list =
+                tokio::task::spawn_blocking(move || super::extensions::list(&root, &disabled))
+                    .await
+                    .map_err(err)?;
             let labels: Vec<String> = list
                 .iter()
                 .map(|e| {
@@ -1155,7 +1246,8 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
         3 => {
             match op {
                 "clear-jobs" => {
-                    let list = batch::jobs(&app.engine, &app.queue, json!({"op":"list","id":""})).await?;
+                    let list =
+                        batch::jobs(&app.engine, &app.queue, json!({"op":"list","id":""})).await?;
                     if let Some(jobs) = list["jobs"].as_array() {
                         for j in jobs {
                             if let Some(id) = j["id"].as_str() {
@@ -1181,6 +1273,7 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                         &c.request,
                         op == "pdf-import",
                         op == "import-folder",
+                        c.layout,
                     )
                     .await?;
                     if !id.is_empty() {
@@ -1230,16 +1323,30 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                             let end = e["end"] == true && {
                                 let mut last = last_refresh.lock().unwrap();
                                 let due = last.elapsed().as_millis() >= 400;
-                                if due { *last = std::time::Instant::now(); }
+                                if due {
+                                    *last = std::time::Instant::now();
+                                }
                                 due
                             };
                             ui.upgrade_in_event_loop(move |w| {
-                                if w.get_page() != 3 || w.get_job_id().as_str() != job { return; }
-                                if start { w.set_status(format!("#{} · 翻译中 / Translating",index).into()); }
+                                if w.get_page() != 3 || w.get_job_id().as_str() != job {
+                                    return;
+                                }
+                                if start {
+                                    w.set_status(
+                                        format!("#{} · 翻译中 / Translating", index).into(),
+                                    );
+                                }
                                 if w.get_comparison() {
                                     let row = w.invoke_find_unit(index as i32 - 1);
-                                    if row < 0 { return; }
-                                    if start && (w.get_selected() < 0 || w.get_pdf_mode() || w.get_parallel() == 1) {
+                                    if row < 0 {
+                                        return;
+                                    }
+                                    if start
+                                        && (w.get_selected() < 0
+                                            || w.get_pdf_mode()
+                                            || w.get_parallel() == 1)
+                                    {
                                         w.set_selected(row);
                                         w.invoke_choose(row);
                                     }
@@ -1397,6 +1504,8 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
     let busy = matches!(
         op.as_str(),
         "install"
+            | "catalog"
+            | "catalog-install"
             | "ext-install-zip"
             | "ext-preflight"
             | "ext-update-all"
@@ -1643,11 +1752,17 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
                 && value(&data["id"]) == ui.get_job_id().as_str()
                 && {
                     let previous = app.rows.lock().unwrap();
-                    let unit = previous.get(ui.get_selected() as usize).and_then(|r| r["index"].as_i64());
-                    if let Some(index) = unit.and_then(|id| rows.iter().position(|r| r["index"] == id)) {
+                    let unit = previous
+                        .get(ui.get_selected() as usize)
+                        .and_then(|r| r["index"].as_i64());
+                    if let Some(index) =
+                        unit.and_then(|id| rows.iter().position(|r| r["index"] == id))
+                    {
                         ui.set_selected(index as i32);
                         true
-                    } else { false }
+                    } else {
+                        false
+                    }
                 };
             if page == 3 {
                 ui.set_job_id(value(&data["id"]).into());

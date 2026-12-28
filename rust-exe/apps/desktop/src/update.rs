@@ -216,6 +216,11 @@ pub fn helper() -> Result<()> {
         Command::new(dir.parent().unwrap().join(name))
             .arg("--update-failed")
             .spawn()?;
+    } else {
+        // The replacement has signalled readiness. Keep rollback files on failure only.
+        for file in ["payload", "previous.exe"] {
+            let _ = fs::remove_file(dir.join(file));
+        }
     }
     Ok(())
 }
