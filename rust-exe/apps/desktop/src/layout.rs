@@ -145,6 +145,42 @@ fn inherited(doc: &Document, mut id: lopdf::ObjectId, key: &[u8]) -> Option<Obje
     None
 }
 
+fn fit(text: &str, w: f32, h: f32) -> Option<(f32, Vec<String>)> {
+    let mut size = (h * 0.86).min(24.);
+    while size >= 6. {
+        let cols = (w / size).floor() as usize;
+        let lines = (h / (size * 1.15)).floor() as usize;
+        if cols > 0 && text.encode_utf16().count() <= cols.saturating_mul(lines) {
+            let mut out = Vec::new();
+            let mut line = String::new();
+            let mut used = 0;
+            for ch in text.chars() {
+                if used + ch.len_utf16() > cols {
+                    out.push(std::mem::take(&mut line));
+                    used = 0;
+                }
+                used += ch.len_utf16();
+                line.push(ch);
+            }
+            out.push(line);
+            if out.len() <= lines && used <= cols {
+                return Some((size, out));
+            }
+        }
+        size -= 0.5;
+    }
+    None
+}
+
+#[test]
+fn wrapping() {
+    let text = "Hello 中文 test";
+    let (_, lines) = fit(text, 60., 24.).unwrap();
+    assert!(lines.len() > 1);
+    assert_eq!(lines.concat(), text);
+    assert!(fit(&text.repeat(50), 60., 24.).is_none());
+}
+
 pub fn render(info: &Value, rows: &[Value], dual: bool) -> Result<Vec<u8>> {
     let path = Path::new(info["path"].as_str().ok_or("缺少 PDF 路径")?);
     if std::fs::metadata(path)?.len() > 32 * 1024 * 1024 {
@@ -160,6 +196,7 @@ pub fn render(info: &Value, rows: &[Value], dual: bool) -> Result<Vec<u8>> {
     let parent = doc.new_object_id();
     let font = super::pdf::add_font(&mut doc);
     let mut kids = Vec::new();
+    let mut notes = Vec::new();
     for (num, id) in pages {
         let mut page = doc.get_object(id)?.as_dict()?.clone();
         for key in ["MediaBox", "CropBox", "Resources", "Rotate"] {
@@ -224,8 +261,11 @@ pub fn render(info: &Value, rows: &[Value], dual: bool) -> Result<Vec<u8>> {
             if bw <= 0. || bh <= 0. {
                 continue;
             }
-            let size = bh.min(24.);
-            let scale = (100. * bw / (size * text.chars().count() as f32)).min(100.);
+            let (size,lines)=fit(&text,bw,bh).unwrap_or_else(||{
+                let label=format!("[{}]",notes.len()+1);
+                notes.push(json!({"result":format!("第 {num} 页 {label}  {}\n{text}",super::value(&row["text"]))}));
+                ((bh*0.86).min(bw/label.len() as f32),vec![label])
+            });
             ops.extend([
                 Operation::new("g", vec![1.into()]),
                 Operation::new("re", vec![left.into(), bottom.into(), bw.into(), bh.into()]),
@@ -233,17 +273,19 @@ pub fn render(info: &Value, rows: &[Value], dual: bool) -> Result<Vec<u8>> {
                 Operation::new("g", vec![0.into()]),
                 Operation::new("BT", vec![]),
                 Operation::new("Tf", vec!["IndexTranslation".into(), size.into()]),
-                Operation::new("Tz", vec![scale.into()]),
-                Operation::new("Td", vec![left.into(), (bottom + bh * 0.15).into()]),
-                Operation::new(
+                Operation::new("Td", vec![left.into(), (bottom + bh - size * 0.95).into()]),
+            ]);
+            for line in lines {
+                ops.push(Operation::new(
                     "Tj",
                     vec![Object::String(
-                        text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+                        line.encode_utf16().flat_map(u16::to_be_bytes).collect(),
                         lopdf::StringFormat::Hexadecimal,
                     )],
-                ),
-                Operation::new("ET", vec![]),
-            ]);
+                ));
+                ops.push(Operation::new("Td", vec![0.into(), (-size * 1.15).into()]));
+            }
+            ops.push(Operation::new("ET", vec![]));
         }
         ops.push(Operation::new("Q", vec![]));
         let mut streams = vec![Object::Reference(
@@ -266,6 +308,7 @@ pub fn render(info: &Value, rows: &[Value], dual: bool) -> Result<Vec<u8>> {
         };
         kids.push(Object::Reference(translated));
     }
+    super::pdf::append(&mut doc, parent, font, &notes, false, &mut kids)?;
     doc.objects.insert(
         parent,
         dictionary! {"Type"=>"Pages","Count"=>kids.len() as i64,"Kids"=>kids}.into(),
@@ -294,9 +337,14 @@ fn mixed_pdf() -> Result<()> {
     for dual in [false, true] {
         let data = render(&info, &rows, dual)?;
         let doc = Document::load_mem(&data)?;
-        assert_eq!(doc.get_pages().len(), if dual { 4 } else { 2 });
+        assert!(doc.get_pages().len() >= if dual { 4 } else { 2 });
         std::fs::write(path.with_extension(format!("{dual}.pdf")), data)?;
     }
+    rows[0]["result"] = "超长译文".repeat(120).into();
+    let data = render(&info, &rows, false)?;
+    let doc = Document::load_mem(&data)?;
+    assert!(doc.get_pages().len() > 2);
+    assert!(doc.extract_text(&[3])?.contains("超长译文"));
     println!("{} OCR blocks", rows.len());
     Ok(())
 }

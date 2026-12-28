@@ -88,11 +88,15 @@ fn official_catalog() {
 #[ignore = "live catalog"]
 fn live_catalog() {
     let rows = fetch().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let item = rows.iter().min_by_key(|e| e["size"].as_u64()).unwrap();
-    println!(
-        "Loaded {} extensions, installed {}",
-        rows.len(),
-        download(dir.path(), item).unwrap()
-    );
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    for item in &rows {
+        println!("Installed {}", download(dir.path(), item).unwrap());
+    }
+    let list = super::extensions::list(dir.path(), &[]);
+    for id in ["ext-pdf-bilingual", "ext-live-asr", "ext-ocr-overlay"] {
+        assert!(
+            list.iter()
+                .any(|e| e["origin"] == "native" && e["id"] == id && e["enabled"] == true)
+        );
+    }
 }

@@ -10,6 +10,27 @@ pub fn render(rows: &[Value], dual: bool) -> lopdf::Result<Vec<u8>> {
     let mut doc = Document::with_version("1.5");
     let pages = doc.new_object_id();
     let font = add_font(&mut doc);
+    let mut kids = Vec::new();
+    append(&mut doc, pages, font, rows, dual, &mut kids)?;
+    doc.objects.insert(
+        pages,
+        dictionary! {"Type"=>"Pages","Kids"=>kids.clone(),"Count"=>kids.len() as i64,"MediaBox"=>vec![0.into(),0.into(),595.into(),842.into()]}.into(),
+    );
+    let catalog = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+    doc.trailer.set("Root", catalog);
+    let mut data = Vec::new();
+    doc.save_to(&mut data)?;
+    Ok(data)
+}
+
+pub fn append(
+    doc: &mut Document,
+    pages: lopdf::ObjectId,
+    font: lopdf::ObjectId,
+    rows: &[Value],
+    dual: bool,
+    kids: &mut Vec<Object>,
+) -> lopdf::Result<()> {
     let mut lines = vec![];
     for row in rows {
         let src = super::value(&row["text"]);
@@ -27,7 +48,7 @@ pub fn render(rows: &[Value], dual: bool) -> lopdf::Result<Vec<u8>> {
         }
         lines.push((String::new(), 0.));
     }
-    let mut kids = Vec::new();
+
     for sheet in lines.chunks(42) {
         let mut ops = vec![
             Operation::new("BT", vec![]),
@@ -51,20 +72,10 @@ pub fn render(rows: &[Value], dual: bool) -> lopdf::Result<Vec<u8>> {
             dictionary! {},
             Content { operations: ops }.encode()?,
         ));
-        let page = doc.add_object(dictionary! {"Type"=>"Page","Parent"=>pages,"Contents"=>stream,"Resources"=>dictionary!{"Font"=>dictionary!{"F1"=>font}}});
+        let page = doc.add_object(dictionary! {"Type"=>"Page","Parent"=>pages,"MediaBox"=>vec![0.into(),0.into(),595.into(),842.into()],"Contents"=>stream,"Resources"=>dictionary!{"Font"=>dictionary!{"F1"=>font}}});
         kids.push(Object::Reference(page));
     }
-    doc.objects.insert(
-        pages,
-        dictionary! {"Type"=>"Pages","Count"=>kids.len() as i64,"Kids"=>kids,
-        "MediaBox"=>vec![0.into(),0.into(),595.into(),842.into()]}
-        .into(),
-    );
-    let catalog = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
-    doc.trailer.set("Root", catalog);
-    let mut bytes = Vec::new();
-    doc.save_to(&mut bytes)?;
-    Ok(bytes)
+    Ok(())
 }
 
 #[test]

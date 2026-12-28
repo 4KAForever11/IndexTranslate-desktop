@@ -558,6 +558,65 @@ async fn import_files(
 async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, String> {
     let op = c.op.as_str();
     match op {
+        "overlay" => {
+            let root = app.root.clone();
+            let Some((path, rows)) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Image", &["png", "jpg", "jpeg", "bmp"])
+                    .pick_file()
+                else {
+                    return Ok(None);
+                };
+                if fs::metadata(&path).map_err(err)?.len() > 32 * 1024 * 1024 {
+                    return Err("图片超过 32 MB".into());
+                }
+                let data = super::extensions::read("overlay", &path, &root)?;
+                let rows: Vec<(String, [f32; 4])> = serde_json::from_str(&data).map_err(err)?;
+                Ok(Some((path, rows)))
+            })
+            .await
+            .map_err(err)??
+            else {
+                return Ok(Value::Null);
+            };
+            if rows.is_empty() {
+                return Err("没有识别到文字".into());
+            }
+            let mut patches = Vec::new();
+            let count = rows.len();
+            for (i, (text, rect)) in rows.into_iter().enumerate() {
+                let _ = ui.upgrade_in_event_loop(move |w| {
+                    w.set_status(format!("OCR {}/{count}", i + 1).into())
+                });
+                c.request.text = text;
+                c.request.history_limit = Some(0);
+                let res =
+                    engine::translate(&app.engine, "overlay".into(), c.request.clone(), |_| true)
+                        .await?;
+                patches.push((rect, value(&res["text"]).to_owned()));
+            }
+            let _ = ui.upgrade_in_event_loop(move |w| {
+                if let Ok(img) = slint::Image::load_from_path(&path) {
+                    w.set_overlay(img);
+                    w.set_show_patches(true);
+                    w.set_patches(slint::ModelRc::new(slint::VecModel::from(
+                        patches
+                            .into_iter()
+                            .map(|([left, top, wide, high], s)| super::view::PatchBox {
+                                left,
+                                top,
+                                wide,
+                                high,
+                                label: s.into(),
+                            })
+                            .collect::<Vec<_>>(),
+                    )));
+                } else {
+                    w.set_status("无法显示原图".into());
+                }
+            });
+            return Ok(json!({"status":format!("OCR · {count} 行")}));
+        }
         "paste-image" => {
             let item = tokio::task::spawn_blocking(|| -> Result<_, String> {
                 let bmp = super::platform::clipboard_image_bmp().ok_or("剪贴板中没有图片")?;
@@ -730,7 +789,7 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
             let mut labels = vec!["Whisper 1.7.6 · Rust".to_string()];
             labels.extend(entries.iter().map(|e| {
                 format!(
-                    "{} v{} · {} MB · 仅 2.x",
+                    "{} v{} · {} MB · Rust 原生",
                     value(&e["name"]),
                     value(&e["version"]),
                     e["size"].as_u64().unwrap_or(0) / 1_000_000
@@ -753,14 +812,16 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                 .get((selected - 1) as usize)
                 .cloned();
             let name = tokio::task::spawn_blocking(move || -> Result<String, String> {
-                if selected == 0 {
+                if selected == 0 || entry.as_ref().is_some_and(|e| e["id"] == "ext-live-asr") {
                     if !root
                         .join("extensions/whisper-1.7.6/ggml-model.bin")
                         .is_file()
                     {
                         super::extensions::install(&root).map_err(err)?;
                     }
-                    return Ok("Whisper".into());
+                    if selected == 0 {
+                        return Ok("Whisper".into());
+                    }
                 }
                 super::remote::download(&root, &entry.ok_or("请选择扩展")?).map_err(err)
             })
@@ -1418,6 +1479,32 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
 }
 
 pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
+    if c.op == "ext-run" {
+        let selected = app
+            .extensions
+            .lock()
+            .unwrap()
+            .get(c.ext_selected as usize)
+            .cloned()
+            .unwrap_or_default();
+        if selected["enabled"] != true {
+            ui.set_status("请先启用扩展".into());
+            return;
+        }
+        let _ = ui
+            .as_weak()
+            .upgrade_in_event_loop(move |ui| match value(&selected["id"]) {
+                "ext-pdf-bilingual" => {
+                    ui.invoke_navigate(7);
+                    ui.set_preserve_layout(true);
+                    ui.invoke_action("pdf-import".into());
+                }
+                "ext-ocr-overlay" => ui.invoke_action("overlay".into()),
+                "ext-live-asr" | "whisper-1.7.6" => ui.invoke_action("captions".into()),
+                _ => ui.set_status("此扩展没有原生实现".into()),
+            });
+        return;
+    }
     if c.op == "captions" {
         if ui.get_recording() {
             app.stop_audio();
@@ -1518,6 +1605,7 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
             | "drop-import"
             | "load-terms"
             | "save-terms"
+            | "overlay"
             | "paste-image"
             | "attach"
             | "attach-url"

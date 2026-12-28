@@ -12,7 +12,7 @@ use windows::{
     Storage::Streams::{DataWriter, InMemoryRandomAccessStream},
 };
 
-fn ocr(path: &Path) -> windows::core::Result<String> {
+fn ocr(path: &Path, boxes: bool) -> windows::core::Result<String> {
     let stream = InMemoryRandomAccessStream::new()?;
     let writer = DataWriter::CreateDataWriter(&stream)?;
     writer.WriteBytes(&fs::read(path)?)?;
@@ -24,6 +24,27 @@ fn ocr(path: &Path) -> windows::core::Result<String> {
     let result = OcrEngine::TryCreateFromUserProfileLanguages()?
         .RecognizeAsync(&bitmap)?
         .join()?;
+    if boxes {
+        let mut rows = Vec::new();
+        let (w, h) = (bitmap.PixelWidth()? as f32, bitmap.PixelHeight()? as f32);
+        for line in result.Lines()? {
+            let (mut x, mut y, mut r, mut b) = (w, h, 0f32, 0f32);
+            for word in line.Words()? {
+                let a = word.BoundingRect()?;
+                x = x.min(a.X);
+                y = y.min(a.Y);
+                r = r.max(a.X + a.Width);
+                b = b.max(a.Y + a.Height);
+            }
+            if r > x && b > y {
+                rows.push((
+                    join_cjk(&line.Text()?.to_string()),
+                    [x / w, y / h, (r - x) / w, (b - y) / h],
+                ));
+            }
+        }
+        return Ok(serde_json::to_string(&rows).unwrap());
+    }
     let text = result.Text()?.to_string();
     Ok(join_cjk(&text))
 }
@@ -58,7 +79,7 @@ pub fn worker() -> Result<(), Box<dyn std::error::Error>> {
         Some(kind @ ("pdf" | "layout")) => {
             super::layout::extract(path, kind == "layout").map_err(|e| e.to_string())
         }
-        Some("ocr") => ocr(path).map_err(|e| e.to_string()),
+        Some(k @ ("ocr" | "overlay")) => ocr(path, k == "overlay").map_err(|e| e.to_string()),
         _ => Err("unsupported worker".into()),
     };
     let reply = match result {
@@ -585,4 +606,15 @@ fn asr_fixture() {
     stop.cancel();
     let cancelled = read_cancel("asr", &base.join("test.wav"), tmp.path(), Some(&stop));
     assert_eq!(cancelled.unwrap_err(), "已停止");
+}
+#[test]
+#[ignore = "requires Windows OCR and image"]
+fn overlay_fixture() {
+    let path = std::path::PathBuf::from(std::env::var_os("INDEX_TRANSLATE_FIXTURES").unwrap())
+        .join("native-0.png");
+    let boxes: Vec<(String, [f32; 4])> = serde_json::from_str(&ocr(&path, true).unwrap()).unwrap();
+    assert!(!boxes.is_empty());
+    for (_, [x, y, w, h]) in boxes {
+        assert!(w > 0. && h > 0. && x + w <= 1.001 && y + h <= 1.001);
+    }
 }

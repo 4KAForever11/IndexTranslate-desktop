@@ -330,6 +330,7 @@ slint::slint! {
         }
     }
 
+    export struct PatchBox { left: float, top: float, wide: float, high: float, label: string }
     export component Desktop inherits Window {
         title: "IndexTranslate · Rust";
         icon: @image-url("../../../../assets/icon.png");
@@ -475,6 +476,10 @@ slint::slint! {
         in-out property <bool> pin;
 
         callback action(string);
+        callback has-image() -> bool;
+        in-out property <image> overlay;
+        in-out property <[PatchBox]> patches;
+        in-out property <bool> show-patches: true;
         callback choose(int);
         callback select-job(int);
         callback find-unit(int) -> int;
@@ -489,7 +494,7 @@ slint::slint! {
         always-on-top: root.pin;
         background: Theme.window-bg;
 
-        function navigate(i: int) {
+        public function navigate(i: int) {
             root.hotkey-slot = 0;
             root.entering = true;
             root.pdf-mode = i == 7;
@@ -773,6 +778,7 @@ slint::slint! {
                                         spacing: 8px;
                                         Text { text: root.tr("已安装与旧版 2.x 扩展", "Installed & Legacy Extensions"); font-weight: 600; color: Theme.text; vertical-alignment: center; }
                                         Rectangle { horizontal-stretch: 1; }
+                                        Button { text: root.tr("使用", "Run"); primary: true; enabled: root.ext-selected >= 0 && !root.busy; clicked => { root.action("ext-run"); } }
                                         Button { text: root.tr("批量检查/更新", "Check all"); enabled: !root.busy; clicked => { root.action("ext-update-all"); } }
                                         Button { text: root.tr("启用 / 停用", "Toggle"); enabled: root.ext-selected >= 0 && !root.busy; clicked => { root.action("ext-toggle"); } }
                                         Button { text: root.tr("卸载", "Uninstall"); enabled: root.ext-selected >= 0 && !root.busy; clicked => { root.action("ext-uninstall"); } }
@@ -786,6 +792,21 @@ slint::slint! {
                                             background: root.ext-selected == i ? Theme.accent-soft : Theme.card-alt;
                                             Text { x: 12px; width: parent.width - 24px; text: item; color: Theme.text; font-size: 12px; overflow: elide; vertical-alignment: center; }
                                             TouchArea { clicked => { root.ext-selected = i; } }
+                                        }
+                                    }
+                                    if root.overlay.width > 0 : Button {
+                                        text: root.show-patches ? "查看原图" : "查看译文";
+                                        clicked => { root.show-patches = !root.show-patches; }
+                                    }
+                                    if root.overlay.width > 0 : Rectangle {
+                                        height: self.width * root.overlay.height / max(1, root.overlay.width);
+                                        Image { source: root.overlay; width: 100%; height: 100%; }
+                                        for p in root.patches : Rectangle {
+                                            visible: root.show-patches;
+                                            x: p.left * parent.width; y: p.top * parent.height;
+                                            width: p.wide * parent.width; height: p.high * parent.height;
+                                            background: white; clip: true;
+                                            Text { text: p.label; color: black; font-size: max(1px, min(parent.height * 0.92, parent.width / max(1, p.label.character-count))); vertical-alignment: center; }
                                         }
                                     }
                                     if root.preflight-report != "" : TextEdit { text: root.preflight-report; read-only: true; wrap: word-wrap; min-height: 100px; }
@@ -941,6 +962,13 @@ slint::slint! {
                                         TextEdit {
                                             width: 100%; height: 100%;
                                             text <=> root.original;
+                                            key-pressed(e) => {
+                                                if e.modifiers.control && !e.modifiers.shift && (e.text == "v" || e.text == "V") && root.has-image() {
+                                                    root.action("paste");
+                                                    return accept;
+                                                }
+                                                return reject;
+                                            }
                                             wrap: word-wrap;
                                             edited => { root.draft-dirty(); }
                                         }

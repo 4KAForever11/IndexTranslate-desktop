@@ -397,6 +397,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let service = app.clone();
     #[cfg(windows)]
     let hk_sender = hk_tx.clone();
+    w.on_has_image(platform::has_image);
     w.on_action(move |op| {
         if let Some(ui) = weak.upgrade() {
             if op == "swap" {
@@ -494,7 +495,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if matches!(op.as_str(), "copy" | "copy-history" | "copy-proxy-url" | "paste") {
                 #[cfg(windows)]
                 {
-                    if op == "paste" && platform::clipboard_image_bmp().is_some() {
+                    if op == "paste" && platform::has_image() {
                         if ui.get_model() == 3 {
                             ui.set_status_kind(2);
                             ui.set_status("长文模型不支持图片，请切换模型".into());

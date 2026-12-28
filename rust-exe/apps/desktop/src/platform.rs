@@ -6,7 +6,10 @@ use std::{
     sync::{Mutex, OnceLock, mpsc},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, LocalFree, WPARAM},
+    Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, LocalFree,
+        WPARAM,
+    },
     Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
     },
@@ -120,7 +123,8 @@ pub fn parse_hotkey(spec: &str) -> Result<(u32, u32, String), String> {
                     } else {
                         None
                     }
-                } else if let Some(num) = upper.strip_prefix('F').and_then(|s| s.parse::<u32>().ok())
+                } else if let Some(num) =
+                    upper.strip_prefix('F').and_then(|s| s.parse::<u32>().ok())
                     && (1..=24).contains(&num)
                 {
                     Some((0x6F + num, format!("F{num}")))
@@ -582,7 +586,10 @@ pub fn clipboard_text() -> Result<String, String> {
                     std::thread::sleep(std::time::Duration::from_millis(15));
                     continue;
                 }
-                return Err(format!("无法读取剪贴板文本 ({})", io::Error::last_os_error()));
+                return Err(format!(
+                    "无法读取剪贴板文本 ({})",
+                    io::Error::last_os_error()
+                ));
             }
             let max_bytes = GlobalSize(handle);
             let ptr = GlobalLock(handle) as *const u16;
@@ -717,4 +724,7 @@ fn clipboard_win32_round_trip() {
     if let Some(prev) = previous {
         let _ = set_clipboard_text(&prev);
     }
+}
+pub fn has_image() -> bool {
+    unsafe { windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable(8) != 0 }
 }
