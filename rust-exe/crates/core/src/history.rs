@@ -17,6 +17,12 @@ pub fn record(store: &mut Store, r: &Request, answer: &Value, elapsed: i64) -> R
     tx.execute("INSERT INTO history(ts,kind,source_lang,target_lang,model,source_text,result_text,image_thumb,elapsed_ms,source_process)
  VALUES(strftime('%Y-%m-%dT%H:%M:%S','now','localtime'),?,?,?,?,?,?,?,?,?)",
  params![if image{"image"}else{"text"},r.source,r.target,answer["model"].as_str(),r.text,answer["text"].as_str(),thumb,elapsed,r.source_process])?;
+    if image && !r.history_preview.is_empty() {
+        tx.execute(
+            "INSERT INTO hist.image_previews(history_id,jpeg) VALUES(?,?)",
+            params![tx.last_insert_rowid(), r.history_preview],
+        )?;
+    }
     let limit = r.history_limit.unwrap_or(500);
     if limit > 0 {
         tx.execute(
@@ -26,6 +32,22 @@ pub fn record(store: &mut Store, r: &Request, answer: &Value, elapsed: i64) -> R
     }
     tx.commit()
 }
+pub fn image_preview(store: &Store, id: i64) -> Option<String> {
+    let bytes: Vec<u8> = store
+        .db
+        .query_row(
+            "SELECT jpeg FROM hist.image_previews WHERE history_id=?",
+            [id],
+            |row| row.get(0),
+        )
+        .ok()?;
+    Some(format!(
+        "data:{};base64,{}",
+        "image/jpeg",
+        STANDARD.encode(bytes)
+    ))
+}
+
 fn query(store: &Store, op: &str, id: i64, keyword: &str, page: u32) -> Result<Value> {
     let db = &store.db;
     match op {
@@ -114,6 +136,31 @@ fn long_history_search_and_last_page_deletion() {
             .len(),
         30
     );
+}
+
+#[test]
+fn previews_are_loaded_separately_and_follow_history_deletion() {
+    let mut store = Store::open(None).unwrap();
+    let mut request = Request {
+        image: "image".into(),
+        thumbnail: "data:,YQ==".into(),
+        history_limit: Some(1),
+        ..Default::default()
+    };
+    for id in 1..=3 {
+        record(&mut store, &request, &json!({"model":"2B","text":"ok"}), 1).unwrap();
+        assert!(image_preview(&store, id - 1).is_none());
+        let row = &query(&store, "", 0, "", 0).unwrap()["rows"][0];
+        assert!(row["thumb"].as_str().unwrap().ends_with(",YQ=="));
+        if id == 1 {
+            assert!(image_preview(&store, id).is_none());
+        } else {
+            assert!(image_preview(&store, id).unwrap().ends_with(",Yg=="));
+        }
+        request.history_preview = vec![b'b'];
+    }
+    query(&store, "clear", 0, "", 0).unwrap();
+    assert!(image_preview(&store, 3).is_none());
 }
 
 #[test]

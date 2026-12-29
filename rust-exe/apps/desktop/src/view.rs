@@ -946,9 +946,16 @@ slint::slint! {
                                     }
                                     Divider {}
                                     if root.attached : Rectangle {
-                                        height: 136px;
+                                        height: clamp(root.picture.height * 1phx, 64px, 220px);
                                         background: Theme.card-alt;
-                                        Image { width: 100%; height: 100%; source: root.picture; image-fit: contain; }
+                                        Image {
+                                            width: min(parent.width, root.picture.width * 1phx);
+                                            height: min(parent.height, root.picture.height * 1phx);
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            source: root.picture;
+                                            image-fit: contain;
+                                        }
                                     }
                                     FocusScope {
                                         vertical-stretch: 1; horizontal-stretch: 1;

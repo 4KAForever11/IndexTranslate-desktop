@@ -11,6 +11,14 @@ CREATE TABLE IF NOT EXISTS hist.history (
     elapsed_ms  INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS hist.idx_history_ts ON history(ts DESC);
+CREATE TABLE IF NOT EXISTS hist.image_previews (
+    history_id INTEGER PRIMARY KEY,
+    jpeg BLOB NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS hist.delete_image_preview AFTER DELETE ON history
+BEGIN
+    DELETE FROM image_previews WHERE history_id = OLD.id;
+END;
 
 
 CREATE TABLE IF NOT EXISTS jobs.batch_jobs (

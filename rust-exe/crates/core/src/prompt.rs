@@ -34,6 +34,8 @@ pub struct Request {
     pub timeout: u64,
     pub max_tokens: Option<usize>,
     pub thumbnail: String,
+    #[serde(skip)]
+    pub history_preview: Vec<u8>,
     pub history_limit: Option<u32>,
     pub batch_concurrency: Option<usize>,
     pub source_process: String,

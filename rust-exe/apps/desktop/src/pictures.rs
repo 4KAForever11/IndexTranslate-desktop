@@ -3,7 +3,7 @@ use image::{DynamicImage, codecs::jpeg::JpegEncoder};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-fn jpeg(img: &DynamicImage, max: u32) -> Result<String, String> {
+fn jpeg_bytes(img: &DynamicImage, max: u32) -> Result<Vec<u8>, String> {
     let scaled;
     let img = if img.width().max(img.height()) > max {
         scaled = img.thumbnail(max, max);
@@ -22,7 +22,27 @@ fn jpeg(img: &DynamicImage, max: u32) -> Result<String, String> {
     JpegEncoder::new_with_quality(&mut bytes, 90)
         .encode_image(pixels)
         .map_err(|e| e.to_string())?;
-    Ok(format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes)))
+    Ok(bytes)
+}
+
+fn jpeg(img: &DynamicImage, max: u32) -> Result<String, String> {
+    Ok(format!(
+        "data:image/jpeg;base64,{}",
+        STANDARD.encode(jpeg_bytes(img, max)?)
+    ))
+}
+
+pub fn history_preview(url: &str) -> Option<Vec<u8>> {
+    let bytes = STANDARD.decode(url.split_once(',')?.1).ok()?;
+    let img = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    let (w, h) = img.into_dimensions().ok()?;
+    match w.max(h) {
+        0..=240 => None,
+        241..=1024 => Some(bytes),
+        _ => jpeg_bytes(&decode(bytes).ok()?, 1024).ok(),
+    }
 }
 fn natural(name: &str) -> String {
     let mut key = String::new();
@@ -106,21 +126,39 @@ pub fn read(mut paths: Vec<PathBuf>) -> Result<Vec<Value>, String> {
     Ok(items)
 }
 pub fn preview(url: &str) -> slint::Image {
-    let Some((_, b64)) = url.split_once(',') else {
-        return Default::default();
-    };
-    let Ok(data) = STANDARD.decode(b64) else {
-        return Default::default();
-    };
-    let Ok(img) = image::load_from_memory(&data) else {
-        return Default::default();
-    };
-    slint::Image::from_rgb8(slint::SharedPixelBuffer::clone_from_slice(
-        img.to_rgb8().as_raw(),
+    pixels(url).map(slint::Image::from_rgb8).unwrap_or_default()
+}
+
+pub fn pixels(url: &str) -> Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>> {
+    let img = decode(STANDARD.decode(url.split_once(',')?.1).ok()?)
+        .ok()?
+        .into_rgb8();
+    Some(slint::SharedPixelBuffer::clone_from_slice(
+        img.as_raw(),
         img.width(),
         img.height(),
     ))
 }
+#[test]
+fn screenshot_preview_keeps_detail_without_enlarging_thumbnails() {
+    for (width, expected) in [(240, 0), (370, 370), (1600, 1024)] {
+        let item = from_dynamic(&DynamicImage::new_rgb8(width, 136), "screenshot").unwrap();
+        let url = item["image"].as_str().unwrap();
+        assert_eq!(pixels(url).unwrap().width(), width);
+        assert_eq!(
+            pixels(item["meta"]["thumb"].as_str().unwrap())
+                .unwrap()
+                .width(),
+            240
+        );
+        let saved = history_preview(url);
+        assert_eq!(
+            saved.map(|data| decode(data).unwrap().width()).unwrap_or(0),
+            expected
+        );
+    }
+}
+
 #[test]
 fn clipboard_formats_and_size_bounds() {
     use image::{DynamicImage, ImageFormat};

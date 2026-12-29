@@ -136,6 +136,7 @@ impl Command {
             stream: w.get_pdf_mode() || w.get_streaming(),
             image,
             thumbnail,
+            history_preview: Vec::new(),
             group: if !w.get_glossary_on() {
                 String::new()
             } else {
@@ -562,9 +563,10 @@ fn attach(app: &App, ui: &Weak<Desktop>, mut item: Value) {
         return;
     };
     let thumb = value(&item["meta"]["thumb"]).to_owned();
-    *app.picture.lock().unwrap() = (image, thumb.clone());
+    let pixels = super::pictures::pixels(&image);
+    *app.picture.lock().unwrap() = (image, thumb);
     let _ = ui.upgrade_in_event_loop(move |w| {
-        w.set_picture(super::pictures::preview(&thumb));
+        w.set_picture(pixels.map(slint::Image::from_rgb8).unwrap_or_default());
         w.set_attached(true);
         w.set_show_url_bar(false);
     });
@@ -1045,6 +1047,10 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                 return Err("请指定目标语言".into());
             }
             let probe = op == "probe";
+            if !c.request.thumbnail.is_empty() && c.request.history_limit != Some(0) {
+                c.request.history_preview =
+                    super::pictures::history_preview(&c.request.image).unwrap_or_default();
+            }
             let response = engine::translate(
                 &app.engine,
                 if probe { "probe" } else { "main" }.into(),
@@ -1688,9 +1694,13 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
         ui.set_translated(value(&c.selected["result"]).into());
         let thumb = value(&c.selected["thumb"]);
         if !thumb.is_empty() {
-            let img = super::pictures::preview(thumb);
+            let image = c.selected["id"]
+                .as_i64()
+                .and_then(|id| history::image_preview(&app.engine.store.lock().unwrap(), id))
+                .unwrap_or_else(|| thumb.to_string());
+            let img = super::pictures::preview(&image);
             if img.size().width > 0 {
-                *app.picture.lock().unwrap() = (thumb.to_string(), thumb.to_string());
+                *app.picture.lock().unwrap() = (image, thumb.to_string());
                 ui.set_picture(img);
                 ui.set_attached(true);
             }
