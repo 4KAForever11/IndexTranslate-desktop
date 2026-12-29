@@ -11,6 +11,17 @@ CREATE TABLE IF NOT EXISTS hist.history (
     elapsed_ms  INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS hist.idx_history_ts ON history(ts DESC);
+CREATE TABLE IF NOT EXISTS hist.history_context (
+    history_id INTEGER PRIMARY KEY,
+    requested_model TEXT NOT NULL,
+    instruction TEXT NOT NULL,
+    image_digest TEXT NOT NULL,
+    cached INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS hist.delete_history_context AFTER DELETE ON history
+BEGIN
+    DELETE FROM history_context WHERE history_id = OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS hist.image_previews (
     history_id INTEGER PRIMARY KEY,
     jpeg BLOB NOT NULL

@@ -36,6 +36,8 @@ pub struct Request {
     pub thumbnail: String,
     #[serde(skip)]
     pub history_preview: Vec<u8>,
+    #[serde(skip)]
+    pub restored_image_digest: String,
     pub history_limit: Option<u32>,
     pub batch_concurrency: Option<usize>,
     pub source_process: String,

@@ -1,6 +1,6 @@
 use crate::{
     prompt::{LONG, MODELS, Request},
-    store::{Store, cache_key},
+    store::{Store, cache_key, key_with_digest},
 };
 use futures_util::TryStreamExt;
 use serde_json::{Value, json};
@@ -232,8 +232,19 @@ impl Engine {
             .resolve(req)
             .map_err(|e| e.to_string())?;
         let chain = candidates(req);
-        let key = (req.cache && req.capacity > 0 && req.image.is_empty())
-            .then(|| cache_key(req, &base, &terms));
+        let enabled = req.cache && req.capacity > 0;
+        // A restored preview may be smaller than the original. Only use its
+        // original fingerprint for reads, never for writing a new result.
+        if enabled && !req.image.is_empty() && !req.restored_image_digest.is_empty() {
+            let original = key_with_digest(req, &base, &terms, &req.restored_image_digest);
+            if let Ok(Some((text, model))) = self.store.lock().unwrap().lookup(&original, req.days)
+            {
+                return Ok(
+                    json!({"text":text,"model":model,"cached":true,"terms":terms,"fromOriginal":true}),
+                );
+            }
+        }
+        let key = enabled.then(|| cache_key(req, &base, &terms));
         if let Some(k) = &key
             && let Ok(Some((text, model))) = self.store.lock().unwrap().lookup(k, req.days)
         {

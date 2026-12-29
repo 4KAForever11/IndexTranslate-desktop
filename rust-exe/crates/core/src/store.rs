@@ -21,27 +21,43 @@ pub(crate) fn now() -> f64 {
         .as_secs_f64()
 }
 
-// Match Python json.dumps(ensure_ascii=False), including spaces after commas.
 pub fn cache_key(req: &Request, base: &str, terms: &[String]) -> String {
+    let digest = if req.image.is_empty() {
+        String::new()
+    } else {
+        image_digest(&req.image)
+    };
+    key_with_digest(req, base, terms, &digest)
+}
+
+pub(crate) fn image_digest(image: &str) -> String {
+    format!("{:x}", Sha256::digest(image.as_bytes()))
+}
+
+// Preserve Python's text key format, including spaces after commas.
+pub(crate) fn key_with_digest(req: &Request, base: &str, terms: &[String], digest: &str) -> String {
     let model = if req.custom {
         format!("openai_compat:{base}:{}", req.model)
     } else {
         req.model.clone()
     };
     let quoted = |s: &String| json!(s).to_string();
-    let fields = [
-        &req.text,
-        &req.source,
-        &req.target,
-        &model,
-        &req.instruction,
-    ]
-    .into_iter()
-    .map(quoted)
-    .collect::<Vec<_>>()
-    .join(", ");
+    let text = req.text.trim().replace("\r\n", "\n");
+    let fields = [&text, &req.source, &req.target, &model, &req.instruction]
+        .into_iter()
+        .map(quoted)
+        .collect::<Vec<_>>()
+        .join(", ");
     let list = terms.iter().map(quoted).collect::<Vec<_>>().join(", ");
-    format!("{:x}", Sha256::digest(format!("[{fields}, [{list}]]")))
+    let mut input = format!("[{fields}, [{list}]]");
+    if !digest.is_empty() {
+        input.push_str("\nimage:");
+        input.push_str(digest);
+    }
+    if req.temperature != 0.0 || req.max_tokens.is_some() {
+        input.push_str(&json!([req.temperature, req.max_tokens]).to_string());
+    }
+    format!("{:x}", Sha256::digest(input))
 }
 
 #[derive(Deserialize)]
@@ -204,7 +220,8 @@ impl Store {
             db.execute_batch(&format!("PRAGMA {schema}.user_version={version}"))?;
         }
         tx.commit()?;
-        let _ = db.execute_batch("PRAGMA cache_size=-1024; PRAGMA mmap_size=0; PRAGMA shrink_memory;");
+        let _ =
+            db.execute_batch("PRAGMA cache_size=-1024; PRAGMA mmap_size=0; PRAGMA shrink_memory;");
         Ok(Self {
             db,
             hits: 0,
@@ -221,6 +238,10 @@ impl Store {
         self.lookups += 1;
         let hit=self.db.query_row("SELECT result_text,model_used FROM translation_cache WHERE cache_key=? AND updated_at>=? AND trim(result_text)<>''",params![key,if days==0{0.}else{now()-days as f64*86400.}],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         if hit.is_some() {
+            self.db.execute(
+                "UPDATE translation_cache SET updated_at=? WHERE cache_key=?",
+                params![now(), key],
+            )?;
             self.hits += 1
         }
         Ok(hit)

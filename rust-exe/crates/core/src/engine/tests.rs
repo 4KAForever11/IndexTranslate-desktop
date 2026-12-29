@@ -250,6 +250,76 @@ pub(super) fn mock(replies: Vec<(u16, String, u64)>) -> (Engine, String) {
 }
 
 #[tokio::test]
+async fn repeat_text_and_image_requests_use_one_response_each() {
+    let (engine, base) = mock(vec![
+        (200, format!("{PART}{DONE}"), 0),
+        (200, format!("{PART}{DONE}"), 0),
+    ]);
+    let engine = Arc::new(engine);
+    let mut r = request();
+    r.custom = true;
+    r.endpoint = base;
+    r.instruction = "Keep labels".into();
+    r.text = "  hello\r\nthere\r\n".into();
+    let run = |req| translate(&engine, "main".into(), req, |_| true);
+    assert_eq!(run(r.clone()).await.unwrap()["cached"], false);
+    r.text = "hello\nthere".into();
+    assert_eq!(run(r.clone()).await.unwrap()["cached"], true);
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let png = include_bytes!("../../../../../assets/icon.png");
+    r.image = format!("data:{};base64,{}", "image/png", STANDARD.encode(png));
+    assert_eq!(run(r.clone()).await.unwrap()["cached"], false);
+    assert_eq!(run(r.clone()).await.unwrap()["cached"], true);
+    let records = crate::history::history(&engine, "list".into(), 0, "".into(), 0).unwrap();
+    let row = &records["rows"][0];
+    assert_eq!(row["cached"], true);
+    assert_eq!(row["instruction"], r.instruction);
+    assert_eq!(row["requestedModel"], r.model);
+    r.restored_image_digest = row["imageDigest"].as_str().unwrap().into();
+    r.image = format!("data:{};base64,{}", "image/png", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+    let restored = run(r).await.unwrap();
+    assert_eq!(restored["cached"], true);
+    assert_eq!(restored["fromOriginal"], true);
+    assert_eq!(restored["text"], "译");
+}
+
+#[test]
+fn image_cache_separates_content_language_model_and_rules() {
+    let mut r = request();
+    r.image = "data:,YQ==".into();
+    let key = cache_key(&r, "", &[]);
+    assert_ne!(key, cache_key(&r, "", &["cat→猫".into()]));
+    for variant in [
+        Request {
+            image: String::new(),
+            ..r.clone()
+        },
+        Request {
+            image: "data:,Yg==".into(),
+            ..r.clone()
+        },
+        Request {
+            target: "ja".into(),
+            ..r.clone()
+        },
+        Request {
+            model: MODELS[0].into(),
+            ..r.clone()
+        },
+        Request {
+            instruction: "formal".into(),
+            ..r.clone()
+        },
+        Request {
+            temperature: 0.8,
+            ..r.clone()
+        },
+    ] {
+        assert_ne!(key, cache_key(&variant, "", &[]));
+    }
+}
+
+#[tokio::test]
 async fn fallback_cooldown_then_cache() {
     let (engine, base) = mock(vec![
         (429, String::new(), 0),

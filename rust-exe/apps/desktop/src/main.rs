@@ -1020,7 +1020,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     shutdown.stop_audio();
     result?;
-    if live && (w.get_translated().is_empty() || !w.get_status().contains("Cache")) {
+    if live && (w.get_translated().is_empty() || !(w.get_status().contains("Cache hit") || w.get_status().contains("缓存命中"))) {
         return Err(format!("Live translation/cache check failed: {}", w.get_status()).into());
     }
     Ok(())

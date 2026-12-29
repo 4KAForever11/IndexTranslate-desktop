@@ -8,7 +8,7 @@ use index_core::{
 };
 use index_parsers::{DocumentParser, Format, decode};
 use serde_json::{Value, json};
-use slint::{ComponentHandle, Weak};
+use slint::{ComponentHandle, Model, Weak};
 use std::{
     fs,
     io::Write,
@@ -20,7 +20,7 @@ pub struct App {
     pub engine: Arc<Engine>,
     pub root: PathBuf,
     pub settings: Value,
-    pub picture: Mutex<(String, String)>,
+    pub picture: Mutex<(String, String, String)>,
     pub rows: Mutex<Value>,
     pub jobs: Mutex<Value>,
     pub extensions: Mutex<Vec<Value>>,
@@ -108,7 +108,7 @@ impl Command {
         } else {
             MODELS[w.get_model().clamp(0, 3) as usize].to_string()
         };
-        let (image, thumbnail) = if op == "translate" && w.get_attached() {
+        let (image, thumbnail, restored_image_digest) = if op == "translate" && w.get_attached() {
             app.picture.lock().unwrap().clone()
         } else {
             Default::default()
@@ -136,6 +136,7 @@ impl Command {
             stream: w.get_pdf_mode() || w.get_streaming(),
             image,
             thumbnail,
+            restored_image_digest,
             history_preview: Vec::new(),
             group: if !w.get_glossary_on() {
                 String::new()
@@ -564,7 +565,7 @@ fn attach(app: &App, ui: &Weak<Desktop>, mut item: Value) {
     };
     let thumb = value(&item["meta"]["thumb"]).to_owned();
     let pixels = super::pictures::pixels(&image);
-    *app.picture.lock().unwrap() = (image, thumb);
+    *app.picture.lock().unwrap() = (image, thumb, String::new());
     let _ = ui.upgrade_in_event_loop(move |w| {
         w.set_picture(pixels.map(slint::Image::from_rgb8).unwrap_or_default());
         w.set_attached(true);
@@ -1538,6 +1539,9 @@ fn history_item(row: &Value, english: bool) -> super::view::HistoryItem {
         ),
         value(&row["model"]).to_owned(),
     ];
+    if row["cached"] == true {
+        meta.insert(0, if english { "Cache hit" } else { "缓存命中" }.into());
+    }
     if let Some(ms) = row["elapsed"].as_u64().filter(|ms| *ms > 0) {
         meta.push(format!("{:.1}s", ms as f64 / 1000.));
     }
@@ -1666,7 +1670,18 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
         if let Some(i) = language_index(value(&c.selected["target"])) {
             ui.set_dst(i);
         }
-        let model = value(&c.selected["model"]);
+        let model = c.selected["requestedModel"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| value(&c.selected["model"]));
+        if let Some(instruction) = c.selected["instruction"].as_str() {
+            ui.set_instruction(instruction.into());
+            let styles = ui.get_style_prompts();
+            let index = (0..styles.row_count())
+                .find(|i| styles.row_data(*i).is_some_and(|s| s == instruction))
+                .unwrap_or(0);
+            ui.set_style_index(index as i32);
+        }
         if let Some(i) = MODELS.iter().position(|m| *m == model) {
             ui.set_model(i as i32);
         } else if !model.is_empty() && model == ui.get_custom().as_str() {
@@ -1700,7 +1715,11 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
                 .unwrap_or_else(|| thumb.to_string());
             let img = super::pictures::preview(&image);
             if img.size().width > 0 {
-                *app.picture.lock().unwrap() = (image, thumb.to_string());
+                *app.picture.lock().unwrap() = (
+                    image,
+                    thumb.to_string(),
+                    value(&c.selected["imageDigest"]).to_owned(),
+                );
                 ui.set_picture(img);
                 ui.set_attached(true);
             }
@@ -1825,11 +1844,21 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
                 ui.set_translated(value(&data["text"]).into());
                 ui.set_status_kind(1);
                 let tag = if data["cached"] == true {
-                    "Cache"
+                    if ui.get_english() {
+                        "Cache hit"
+                    } else {
+                        "缓存命中"
+                    }
+                } else if data["cacheError"] == true {
+                    if ui.get_english() {
+                        "Cache write failed"
+                    } else {
+                        "缓存写入失败"
+                    }
                 } else {
                     "OK"
                 };
-                ui.set_status(format!("{} · {}", value(&data["model"]), tag).into());
+                ui.set_status(format!("{} · {}", tag, value(&data["model"])).into());
                 ui.set_elapsed(format!("耗时 {:.1}s", started.elapsed().as_secs_f32()).into());
                 return;
             }

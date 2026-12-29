@@ -17,10 +17,22 @@ pub fn record(store: &mut Store, r: &Request, answer: &Value, elapsed: i64) -> R
     tx.execute("INSERT INTO history(ts,kind,source_lang,target_lang,model,source_text,result_text,image_thumb,elapsed_ms,source_process)
  VALUES(strftime('%Y-%m-%dT%H:%M:%S','now','localtime'),?,?,?,?,?,?,?,?,?)",
  params![if image{"image"}else{"text"},r.source,r.target,answer["model"].as_str(),r.text,answer["text"].as_str(),thumb,elapsed,r.source_process])?;
+    let id = tx.last_insert_rowid();
+    let digest = if !image || !r.cache || r.capacity == 0 {
+        String::new()
+    } else if answer["fromOriginal"] == true {
+        r.restored_image_digest.clone()
+    } else {
+        crate::store::image_digest(&r.image)
+    };
+    tx.execute(
+        "INSERT INTO hist.history_context(history_id,requested_model,instruction,image_digest,cached) VALUES(?,?,?,?,?)",
+        params![id, r.model, r.instruction, digest, answer["cached"] == true],
+    )?;
     if image && !r.history_preview.is_empty() {
         tx.execute(
             "INSERT INTO hist.image_previews(history_id,jpeg) VALUES(?,?)",
-            params![tx.last_insert_rowid(), r.history_preview],
+            params![id, r.history_preview],
         )?;
     }
     let limit = r.history_limit.unwrap_or(500);
@@ -75,11 +87,15 @@ fn query(store: &Store, op: &str, id: i64, keyword: &str, page: u32) -> Result<V
     let count: i64 = db.query_row(&format!("SELECT COUNT(*) {filter}"), [&like], |row| {
         row.get(0)
     })?;
-    let mut stmt=db.prepare(&format!("SELECT id,ts,kind,source_lang,target_lang,model,source_text,result_text,image_thumb,elapsed_ms,source_process {filter} ORDER BY id DESC LIMIT 30 OFFSET ?2"))?;
+    let mut stmt=db.prepare(&format!("SELECT h.*, c.requested_model,c.instruction,c.image_digest,c.cached
+        FROM (SELECT id,ts,kind,source_lang,target_lang,model,source_text,result_text,image_thumb,elapsed_ms,source_process {filter} ORDER BY id DESC LIMIT 30 OFFSET ?2) h
+        LEFT JOIN hist.history_context c ON c.history_id=h.id ORDER BY h.id DESC"))?;
     let rows=stmt.query_map(params![like,i64::from(page)*30],|r|{
  let thumb:Option<Vec<u8>>=r.get(8)?;
  let s=|i:usize|r.get::<_,String>(i);
- Ok(json!({"id":r.get::<_,i64>(0)?,"ts":s(1)?,"kind":s(2)?,"source":s(3)?,"target":s(4)?,"model":s(5)?,"text":s(6)?,"result":s(7)?,"thumb":thumb.map(|b|format!("data:{};base64,{}","image/jpeg",STANDARD.encode(b))),"elapsed":r.get::<_,i64>(9)?,"process":s(10)?}))
+ Ok(json!({"id":r.get::<_,i64>(0)?,"ts":s(1)?,"kind":s(2)?,"source":s(3)?,"target":s(4)?,"model":s(5)?,"text":s(6)?,"result":s(7)?,"thumb":thumb.map(|b|format!("data:{};base64,{}","image/jpeg",STANDARD.encode(b))),"elapsed":r.get::<_,i64>(9)?,"process":s(10)?,
+ "requestedModel":r.get::<_,Option<String>>(11)?, "instruction":r.get::<_,Option<String>>(12)?,
+ "imageDigest":r.get::<_,Option<String>>(13)?, "cached":r.get::<_,Option<bool>>(14)?.unwrap_or(false)}))
  })?.collect::<Result<Vec<_>>>()?;
     Ok(json!({"count":count,"rows":rows}))
 }
