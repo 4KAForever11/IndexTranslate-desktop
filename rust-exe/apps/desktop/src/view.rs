@@ -331,6 +331,7 @@ slint::slint! {
     }
 
     export struct PatchBox { left: float, top: float, wide: float, high: float, label: string }
+    export struct HistoryItem { source: string, result: string, meta: string, thumb: image }
     export component Desktop inherits Window {
         title: "IndexTranslate · Rust";
         icon: @image-url("../../../../assets/icon.png");
@@ -463,6 +464,9 @@ slint::slint! {
         in-out property <string> keyword;
         in-out property <int> history-page;
         in property <int> history-count;
+        in-out property <[HistoryItem]> history-items;
+        in-out property <bool> history-detail;
+        callback search-history(bool);
         in-out property <string> term;
         in-out property <string> meaning;
         in-out property <string> group-name: "默认";
@@ -502,6 +506,7 @@ slint::slint! {
             root.comparison = i == 7;
             root.job-id = "";
             root.rows = []; root.review = ""; root.segment = "";
+            root.history-items = []; root.history-detail = false;
             root.selected = -1; root.keyword = ""; root.history-page = 0;
             root.batch-filter = 0;
             root.action("refresh");
@@ -895,15 +900,14 @@ slint::slint! {
                             vertical-stretch: 1;
                             // Source Card
                             Card {
-                                min-width: 0px;
-                                horizontal-stretch: 1;
+                                min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
                                 VerticalLayout {
                                     spacing: 0px;
                                     HorizontalLayout {
                                         padding-left: 16px; padding-right: 10px; padding-top: 8px; padding-bottom: 8px;
                                         spacing: 4px;
                                         Text { text: root.tr("原文", "Source"); font-size: 13px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
-                                        Text { text: "  " + root.tr("Ctrl+Enter 翻译 · 可拖入图片/文件", "Ctrl+Enter · Drag & drop"); font-size: 11px; color: Theme.muted; vertical-alignment: center; }
+                                        Text { text: "  " + root.tr("Ctrl+Enter 翻译 · 可拖入图片/文件", "Ctrl+Enter · Drag & drop"); overflow: elide; font-size: 11px; color: Theme.muted; vertical-alignment: center; }
                                         Rectangle { horizontal-stretch: 1; }
                                         // 5 crisp Fluent icon buttons matching original TranslatePage!
                                         IconBtn {
@@ -987,8 +991,7 @@ slint::slint! {
                             }
                             // Translation Card
                             Card {
-                                min-width: 0px;
-                                horizontal-stretch: 1;
+                                min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
                                 VerticalLayout {
                                     spacing: 0px;
                                     HorizontalLayout {
@@ -1051,8 +1054,12 @@ slint::slint! {
                         Text { text: root.tr("历史记录", "History"); font-size: 20px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
                         Text { text: root.history-count + root.tr(" 条", " items"); font-size: 12px; color: Theme.muted; vertical-alignment: center; }
                         Rectangle { horizontal-stretch: 1; }
-                        LineEdit { text <=> root.keyword; placeholder-text: root.tr("搜索原文或译文", "Search history"); width: 260px; accepted => { root.history-page = 0; root.action("refresh"); } }
-                        Button { text: root.tr("查询", "Find"); clicked => { root.history-page = 0; root.action("refresh"); } }
+                        LineEdit {
+                            text <=> root.keyword; placeholder-text: root.tr("搜索原文、译文或来源程序", "Search text or source app"); width: 260px;
+                            edited => { root.search-history(false); }
+                            accepted => { root.search-history(true); }
+                        }
+                        Button { text: root.tr("查询", "Find"); clicked => { root.search-history(true); } }
                         Button { text: root.tr("清空全部", "Clear all"); clicked => { root.action("purge"); } }
                     }
                     if root.page == 2 : HorizontalLayout {
@@ -1158,7 +1165,44 @@ slint::slint! {
                             }
                         }
                     }
-                    if root.page > 0 && root.page < 4 : HorizontalLayout {
+                    if root.page == 1 : HorizontalLayout {
+                        vertical-stretch: 1; spacing: 12px;
+                        Card {
+                            horizontal-stretch: 1;
+                            if root.history-items.length == 0 : Text {
+                                text: root.keyword == "" ? root.tr("暂无翻译记录", "No translations yet") : root.tr("没有匹配的记录", "No matches");
+                                color: Theme.muted; horizontal-alignment: center; vertical-alignment: center;
+                            }
+                            ListView {
+                                width: 100%; height: 100%;
+                                for item[i] in root.history-items : Rectangle {
+                                    height: 84px; clip: true;
+                                    background: root.selected == i ? Theme.accent-soft : hit.has-hover ? Theme.card-alt : Theme.card-bg;
+                                    animate background { duration: 100ms; easing: ease-out; }
+                                    if item.thumb.width > 0 : Image { x: 12px; y: 14px; width: 56px; height: 56px; source: item.thumb; image-fit: contain; }
+                                    Rectangle {
+                                        x: item.thumb.width > 0 ? 80px : 14px; width: parent.width - self.x - 18px;
+                                        Text { y: 9px; width: 100%; height: 20px; text: item.source; font-weight: 600; font-size: 13px; color: Theme.text; overflow: elide; }
+                                        Text { y: 31px; width: 100%; height: 20px; text: item.result; font-size: 13px; color: Theme.text; overflow: elide; }
+                                        Text { y: 55px; width: 100%; height: 18px; text: item.meta; font-size: 11px; color: Theme.muted; overflow: elide; }
+                                    }
+                                    Divider { y: parent.height - 1px; }
+                                    hit := TouchArea {
+                                        clicked => { root.selected = i; root.choose(i); }
+                                        double-clicked => { if !root.busy { root.selected = i; root.action("restore"); } }
+                                    }
+                                }
+                            }
+                        }
+                        if root.history-detail && root.selected >= 0 : VerticalLayout {
+                            horizontal-stretch: 1; spacing: 6px;
+                            Text { text: root.tr("原文", "Source") + "  ·  " + root.segment.character-count; color: Theme.muted; }
+                            TextEdit { text: root.segment; wrap: word-wrap; read-only: true; vertical-stretch: 1; }
+                            Text { text: root.tr("译文", "Translation") + "  ·  " + root.review.character-count; color: Theme.muted; }
+                            TextEdit { text: root.review; wrap: word-wrap; read-only: true; vertical-stretch: 1; }
+                        }
+                    }
+                    if root.page == 2 || root.page == 3 : HorizontalLayout {
                         vertical-stretch: root.page == 3 && root.comparison ? 0 : 1;
                         preferred-height: root.page == 3 && root.comparison ? 120px : 290px;
                         spacing: 10px;
@@ -1179,14 +1223,13 @@ slint::slint! {
                                 for value[i] in root.rows : Rectangle {
                                     background: root.selected == i ? Theme.accent-soft : mod(i, 2) == 0 ? Theme.card-bg : Theme.card-alt;
                                     animate background { duration: 110ms; easing: ease-out; }
-                                    height: 58px;
-                                    Text { x: 12px; width: parent.width - 24px; text: value; color: Theme.text; font-size: 12px; wrap: word-wrap; overflow: elide; vertical-alignment: center; }
+                                    height: 58px; clip: true;
+                                    Text { x: 12px; width: parent.width - 24px; height: 100%; text: value; color: Theme.text; font-size: 12px; wrap: word-wrap; overflow: elide; vertical-alignment: center; }
                                     Divider { y: parent.height - 1px; }
                                     TouchArea {
                                         clicked => { root.selected = i; root.choose(i); }
                                         double-clicked => {
                                             if root.page == 3 { root.comparison = true; }
-                                            if root.page == 1 && !root.busy { root.action("restore"); }
                                         }
                                     }
                                 }
@@ -1195,6 +1238,7 @@ slint::slint! {
                     }
                     if root.page == 1 : HorizontalLayout {
                         spacing: 8px;
+                        Button { text: root.history-detail ? root.tr("收起全文", "Hide details") : root.tr("查看全文", "Details"); enabled: root.selected >= 0; clicked => { root.history-detail = !root.history-detail; } }
                         Button { text: root.tr("复制译文", "Copy"); enabled: root.selected >= 0; clicked => { root.action("copy-history"); } }
                         Button { text: root.tr("载入翻译页", "Load to Translate"); primary: true; enabled: root.selected >= 0 && !root.busy; clicked => { root.action("restore"); } }
                         Button { text: root.tr("删除", "Delete"); enabled: root.selected >= 0; clicked => { root.action("delete"); } }

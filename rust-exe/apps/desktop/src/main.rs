@@ -267,15 +267,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|engine| (engine, prefs))
     });
     let w = Desktop::new()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
     let catalog = catalog();
     let mut langs = vec![json!(["auto", "自动检测"])];
     langs.extend(catalog["languages"].as_array().unwrap().iter().cloned());
     let (engine, prefs) = storage.join().map_err(|_| "存储初始化失败")??;
     let engine = Arc::new(engine);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
     let _runtime = runtime.enter();
     let mut state = App::new(engine, root, prefs);
     w.set_languages(strings(langs.iter().map(|v| value(&v[1]).to_owned())));
@@ -398,6 +398,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     let hk_sender = hk_tx.clone();
     w.on_has_image(platform::has_image);
+    let search_window = w.as_weak();
+    let search_timer = slint::Timer::default();
+    w.on_search_history(move |immediate| {
+        let weak = search_window.clone();
+        search_timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(if immediate { 0 } else { 220 }),
+            move || {
+                if let Some(ui) = weak.upgrade() && ui.get_page() == 1 {
+                    ui.set_history_page(0);
+                    ui.invoke_action("refresh".into());
+                }
+            },
+        );
+    });
     w.on_action(move |op| {
         if let Some(ui) = weak.upgrade() {
             if op == "swap" {
@@ -585,7 +600,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 ui.set_attached(false);
                 ui.set_picture(Default::default());
-                service.picture.lock().unwrap().clear();
+                *service.picture.lock().unwrap() = Default::default();
                 if op == "detach" {
                     return;
                 }
@@ -637,7 +652,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 ui.set_segment(value(&row["text"]).into());
                 ui.set_review(value(&row["result"]).into());
-                ui.set_preview(pictures::preview(value(&row["meta"]["thumb"])));
+                if ui.get_page() == 3 {
+                    ui.set_preview(pictures::preview(value(&row["meta"]["thumb"])));
+                }
             }
         }
     });
@@ -720,11 +737,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         (stop, thread)
     };
-    if !testing && w.get_auto_start() {
-        w.invoke_action("proxy".into())
-    }
     let smoke = slint::Timer::default();
     if testing {
+        if !live {
+            let mut store = shutdown.engine.store.lock().unwrap();
+            for (text, result) in [
+                ("Hello".to_owned(), "你好".to_owned()),
+                ("AnUnbrokenIdentifier".repeat(100), "连续文本".repeat(100)),
+                ("\n\n  From the city of the future\r\nto the sea.\n\n".repeat(400),
+                 "从未来之城\n\n到大海。\r\n".repeat(400)),
+            ] {
+                index_core::history::record(
+                    &mut store,
+                    &index_core::prompt::Request {
+                        source: "en".into(), target: "zh".into(), text,
+                        source_process: "editor.exe".into(),
+                        ..Default::default()
+                    },
+                    &json!({"model":MODELS[3],"text":result}),
+                    1234,
+                )?;
+            }
+        }
         if live {
             w.set_model(2);
             w.set_original("Good morning.".into());
@@ -776,6 +810,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             image::ColorType::Rgba8,
                         )
                         .expect("save smoke screenshot");
+                    }
+                    if !live && ui.get_page() == 1 {
+                        assert_eq!(ui.get_history_count(), 3);
+                        ui.set_selected(0);
+                        ui.invoke_choose(0);
+                        ui.set_history_detail(true);
+                        if let Some(folder) = env::var_os("INDEX_TRANSLATE_SMOKE_IMAGES")
+                            && let Ok(frame) = ui.window().take_snapshot()
+                        {
+                            image::save_buffer(
+                                PathBuf::from(folder).join("history-detail.png"),
+                                frame.as_bytes(), frame.width(), frame.height(),
+                                image::ColorType::Rgba8,
+                            ).expect("save history detail");
+                        }
+                        ui.invoke_action("restore".into());
+                        assert_eq!(ui.get_page(), 0);
+                        assert_eq!((ui.get_src(), ui.get_dst(), ui.get_model()), (2, 1, 3));
+                        assert_eq!(ui.get_original().as_str(), "\n\n  From the city of the future\r\nto the sea.\n\n".repeat(400));
+                        assert_eq!(ui.get_translated().as_str(), "从未来之城\n\n到大海。\r\n".repeat(400));
+                        ui.invoke_navigate(2);
+                        return;
                     }
                     if ui.get_pdf_mode() {
                         let _ = slint::quit_event_loop();
@@ -899,6 +955,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     w.show()?;
+    if !testing && w.get_auto_start() {
+        let weak = w.as_weak();
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.invoke_action("proxy".into());
+            }
+        });
+    }
     #[cfg(windows)]
     if !platform::install_file_drop(drop_tx.clone()) {
         slint::Timer::single_shot(Duration::from_millis(250), move || {

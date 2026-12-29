@@ -20,7 +20,7 @@ pub struct App {
     pub engine: Arc<Engine>,
     pub root: PathBuf,
     pub settings: Value,
-    pub picture: Mutex<String>,
+    pub picture: Mutex<(String, String)>,
     pub rows: Mutex<Value>,
     pub jobs: Mutex<Value>,
     pub extensions: Mutex<Vec<Value>>,
@@ -108,6 +108,11 @@ impl Command {
         } else {
             MODELS[w.get_model().clamp(0, 3) as usize].to_string()
         };
+        let (image, thumbnail) = if op == "translate" && w.get_attached() {
+            app.picture.lock().unwrap().clone()
+        } else {
+            Default::default()
+        };
         let mut request = Request {
             text: if op == "translate" {
                 w.get_original().to_string()
@@ -129,11 +134,8 @@ impl Command {
                 String::new()
             },
             stream: w.get_pdf_mode() || w.get_streaming(),
-            image: if op == "translate" && w.get_attached() {
-                app.picture.lock().unwrap().clone()
-            } else {
-                String::new()
-            },
+            image,
+            thumbnail,
             group: if !w.get_glossary_on() {
                 String::new()
             } else {
@@ -555,6 +557,19 @@ async fn import_files(
     import_paths(app, r, paths, layout).await
 }
 
+fn attach(app: &App, ui: &Weak<Desktop>, mut item: Value) {
+    let Value::String(image) = item["image"].take() else {
+        return;
+    };
+    let thumb = value(&item["meta"]["thumb"]).to_owned();
+    *app.picture.lock().unwrap() = (image, thumb.clone());
+    let _ = ui.upgrade_in_event_loop(move |w| {
+        w.set_picture(super::pictures::preview(&thumb));
+        w.set_attached(true);
+        w.set_show_url_bar(false);
+    });
+}
+
 async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, String> {
     let op = c.op.as_str();
     match op {
@@ -619,19 +634,13 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
         }
         "paste-image" => {
             let item = tokio::task::spawn_blocking(|| -> Result<_, String> {
-                let bmp = super::platform::clipboard_image_bmp().ok_or("剪贴板中没有图片")?;
-                let img = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
-                    .map_err(|e| format!("无法解码剪贴板图片: {e}"))?;
+                let bytes = super::platform::clipboard_image().ok_or("剪贴板中没有可读取的图片")?;
+                let img = super::pictures::decode(bytes)?;
                 super::pictures::from_dynamic(&img, "clipboard.png")
             })
             .await
             .map_err(err)??;
-            *app.picture.lock().unwrap() = value(&item["image"]).into();
-            let thumb = value(&item["meta"]["thumb"]).to_owned();
-            let _ = ui.upgrade_in_event_loop(move |w| {
-                w.set_picture(super::pictures::preview(&thumb));
-                w.set_attached(true);
-            });
+            attach(app, ui, item);
             return Ok(json!({"status": "已粘贴剪贴板图片 / Image pasted"}));
         }
         "attach-url" => {
@@ -639,13 +648,7 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
             let item = tokio::task::spawn_blocking(move || super::pictures::from_url(&url))
                 .await
                 .map_err(err)??;
-            *app.picture.lock().unwrap() = value(&item["image"]).into();
-            let thumb = value(&item["meta"]["thumb"]).to_owned();
-            let _ = ui.upgrade_in_event_loop(move |w| {
-                w.set_picture(super::pictures::preview(&thumb));
-                w.set_attached(true);
-                w.set_show_url_bar(false);
-            });
+            attach(app, ui, item);
             return Ok(json!({"status": "已加载图片链接 / Image URL loaded"}));
         }
         "drop-import" => {
@@ -671,12 +674,7 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                     .await
                     .map_err(err)??;
                     if let Some(item) = item {
-                        *app.picture.lock().unwrap() = value(&item["image"]).into();
-                        let thumb = value(&item["meta"]["thumb"]).to_owned();
-                        let _ = ui.upgrade_in_event_loop(move |w| {
-                            w.set_picture(super::pictures::preview(&thumb));
-                            w.set_attached(true);
-                        });
+                        attach(app, ui, item);
                     }
                     return Ok(json!({"status": "已拖入图片 / Image dropped"}));
                 }
@@ -932,12 +930,7 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
             .await
             .map_err(err)??;
             if let Some(item) = item {
-                *app.picture.lock().unwrap() = value(&item["image"]).into();
-                let thumb = value(&item["meta"]["thumb"]).to_owned();
-                let _ = ui.upgrade_in_event_loop(move |w| {
-                    w.set_picture(super::pictures::preview(&thumb));
-                    w.set_attached(true);
-                });
+                attach(app, ui, item);
             }
             return Ok(Value::Null);
         }
@@ -1478,6 +1471,90 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
     }
 }
 
+fn preview_line(text: &str) -> String {
+    let mut space = false;
+    let mut chars = text.trim_start().chars().filter_map(|c| {
+        if c.is_whitespace() {
+            (!std::mem::replace(&mut space, true)).then_some(' ')
+        } else {
+            space = false;
+            Some(c)
+        }
+    });
+    let mut line: String = chars.by_ref().take(160).collect();
+    if chars.any(|c| c != ' ') {
+        line.pop();
+        line.push('…');
+    }
+    line.trim_end().to_owned()
+}
+
+#[test]
+fn history_preview_preserves_boundaries() {
+    assert_eq!(
+        preview_line(" \r\n中文\t\t test\u{2028} 123\n"),
+        "中文 test 123"
+    );
+    assert_eq!(preview_line(&"中".repeat(160)), "中".repeat(160));
+    assert_eq!(
+        preview_line(&"中".repeat(96000)),
+        format!("{}…", "中".repeat(159))
+    );
+}
+
+fn language_index(code: &str) -> Option<i32> {
+    if code == "auto" {
+        return Some(0);
+    }
+    super::catalog()["languages"]
+        .as_array()?
+        .iter()
+        .position(|pair| pair[0] == code)
+        .map(|i| i as i32 + 1)
+}
+
+fn history_item(row: &Value, english: bool) -> super::view::HistoryItem {
+    let language = |code: &str| -> String {
+        match language_index(code) {
+            Some(0) if !english => "自动检测".into(),
+            Some(i) if i > 0 && !english => {
+                value(&super::catalog()["languages"][i as usize - 1][1]).to_owned()
+            }
+            _ => code.to_owned(),
+        }
+    };
+    let mut meta = vec![
+        value(&row["ts"]).replace('T', " "),
+        format!(
+            "{} → {}",
+            language(value(&row["source"])),
+            language(value(&row["target"]))
+        ),
+        value(&row["model"]).to_owned(),
+    ];
+    if let Some(ms) = row["elapsed"].as_u64().filter(|ms| *ms > 0) {
+        meta.push(format!("{:.1}s", ms as f64 / 1000.));
+    }
+    meta.push(value(&row["process"]).to_owned());
+    let mut source = preview_line(value(&row["text"]));
+    if row["kind"] == "image" {
+        source.insert_str(0, if english { "[Image] " } else { "[图片] " });
+    }
+    super::view::HistoryItem {
+        source: source.into(),
+        result: preview_line(value(&row["result"])).into(),
+        meta: preview_line(
+            &meta
+                .into_iter()
+                .filter(|v| !v.is_empty())
+                .collect::<Vec<_>>()
+                .join("  ·  "),
+        )
+        .into(),
+        thumb: super::pictures::preview(value(&row["thumb"])),
+    }
+}
+
 pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
     if c.op == "ext-run" {
         let selected = app
@@ -1574,18 +1651,52 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
     let op = c.op.clone();
     let page = c.page;
     if op == "restore" {
+        if c.selected.is_null() || ui.get_busy() {
+            return;
+        }
+        if let Some(i) = language_index(value(&c.selected["source"])) {
+            ui.set_src(i);
+        }
+        if let Some(i) = language_index(value(&c.selected["target"])) {
+            ui.set_dst(i);
+        }
+        let model = value(&c.selected["model"]);
+        if let Some(i) = MODELS.iter().position(|m| *m == model) {
+            ui.set_model(i as i32);
+        } else if !model.is_empty() && model == ui.get_custom().as_str() {
+            ui.set_model(4);
+        }
+        ui.set_elapsed(
+            c.selected["elapsed"]
+                .as_u64()
+                .filter(|ms| *ms > 0)
+                .map(|ms| format!("{:.1}s", ms as f64 / 1000.))
+                .unwrap_or_default()
+                .into(),
+        );
+        ui.set_status_kind(1);
+        ui.set_status(
+            if ui.get_english() {
+                "History loaded"
+            } else {
+                "已载入历史记录"
+            }
+            .into(),
+        );
+        ui.set_patch_w(0);
         ui.set_original(value(&c.selected["text"]).into());
         ui.set_translated(value(&c.selected["result"]).into());
         let thumb = value(&c.selected["thumb"]);
         if !thumb.is_empty() {
             let img = super::pictures::preview(thumb);
             if img.size().width > 0 {
-                *app.picture.lock().unwrap() = thumb.to_string();
+                *app.picture.lock().unwrap() = (thumb.to_string(), thumb.to_string());
                 ui.set_picture(img);
                 ui.set_attached(true);
             }
         }
-        ui.set_page(0);
+        ui.invoke_navigate(0);
+        ui.invoke_draft_dirty();
         return;
     }
     let busy = matches!(
@@ -1753,10 +1864,21 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
             if page == 1 {
                 ui.set_history_count(data["count"].as_i64().unwrap_or(0) as i32);
                 if rows.is_empty() && ui.get_history_page() > 0 {
-                    ui.set_history_page(ui.get_history_page() - 1);
+                    ui.set_history_page((ui.get_history_count() - 1).max(0) / 30);
                     ui.invoke_action("refresh".into());
                     return;
                 }
+                let items = rows
+                    .iter()
+                    .map(|r| history_item(r, ui.get_english()))
+                    .collect::<Vec<_>>();
+                ui.set_selected(-1);
+                ui.set_history_detail(false);
+                ui.set_segment("".into());
+                ui.set_review("".into());
+                ui.set_history_items(slint::ModelRc::new(slint::VecModel::from(items)));
+                *app.rows.lock().unwrap() = data[key].take();
+                return;
             }
             if page == 2
                 && let Some(groups) = data["groups"].as_array()
@@ -1784,16 +1906,8 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
                         .or_insert(0usize) += 1;
                 }
             }
-            let excerpt = |v: &Value| value(v).chars().take(160).collect::<String>();
+            let excerpt = |v: &Value| preview_line(value(v));
             ui.set_rows(strings(rows.iter().map(|row| match page {
-                1 => format!(
-                    "{}   {}   {}\n{}   →   {}",
-                    value(&row["process"]),
-                    value(&row["ts"]),
-                    value(&row["model"]),
-                    excerpt(&row["text"]),
-                    excerpt(&row["result"])
-                ),
                 2 => format!(
                         "{}{}    {}   →   {}",
                         if disabled.contains(value(&row[0])) {

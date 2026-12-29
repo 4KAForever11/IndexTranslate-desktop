@@ -37,9 +37,19 @@ fn query(store: &Store, op: &str, id: i64, keyword: &str, page: u32) -> Result<V
         }
         _ => {}
     }
-    let like = format!("%{}%", keyword.trim());
-    let filter =
-        "FROM history WHERE source_text LIKE ?1 OR result_text LIKE ?1 OR source_process LIKE ?1";
+    let keyword = keyword.trim();
+    let like = format!(
+        "%{}%",
+        keyword
+            .replace('!', "!!")
+            .replace('%', "!%")
+            .replace('_', "!_")
+    );
+    let filter = if keyword.is_empty() {
+        "FROM history WHERE ?1 IS NOT NULL"
+    } else {
+        "FROM history WHERE source_text LIKE ?1 ESCAPE '!' OR result_text LIKE ?1 ESCAPE '!' OR source_process LIKE ?1 ESCAPE '!'"
+    };
     let count: i64 = db.query_row(&format!("SELECT COUNT(*) {filter}"), [&like], |row| {
         row.get(0)
     })?;
@@ -60,6 +70,50 @@ pub fn history(
     page: u32,
 ) -> Result<Value, String> {
     query(&state.store.lock().unwrap(), &op, id, &keyword, page).map_err(|e| e.to_string())
+}
+
+#[test]
+fn long_history_search_and_last_page_deletion() {
+    let mut store = Store::open(None).unwrap();
+    let text = format!("{}\r\n100%_ok!", "测试".repeat(10000));
+    for i in 0..31 {
+        record(
+            &mut store,
+            &Request {
+                text: if i == 0 {
+                    text.clone()
+                } else {
+                    format!("100abok!{i}")
+                },
+                ..Default::default()
+            },
+            &json!({"model":"9B","text": "translation"}),
+            10,
+        )
+        .unwrap();
+    }
+    let hit = query(&store, "", 0, "%_ok!", 0).unwrap();
+    assert_eq!(hit["count"], 1);
+    assert_eq!(hit["rows"][0]["text"], text);
+    let last = query(&store, "", 0, "", 1).unwrap();
+    assert_eq!(last["rows"], hit["rows"]);
+    let deleted = query(
+        &store,
+        "delete",
+        last["rows"][0]["id"].as_i64().unwrap(),
+        "",
+        1,
+    )
+    .unwrap();
+    assert_eq!(deleted["count"], 30);
+    assert_eq!(deleted["rows"], json!([]));
+    assert_eq!(
+        query(&store, "", 0, "", 0).unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        30
+    );
 }
 
 #[test]

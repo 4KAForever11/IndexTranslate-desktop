@@ -1,6 +1,6 @@
 # IndexTranslate desktop
 
-**Rust 原生正式版 1.2.0** · [Windows x64 便携包](https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/rust-v1.2.0/IndexTranslate-native-1.2.0-win64.zip) · [发行说明](https://github.com/4KAForever11/IndexTranslate-desktop/releases/tag/rust-v1.2.0) · [原生版开发文档](rust-exe/README.md)
+**Rust 原生正式版 1.3.0** · [Windows x64 便携包](https://github.com/4KAForever11/IndexTranslate-desktop/releases/download/rust-v1.3.0/IndexTranslate-native-1.3.0-win64.zip) · [发行说明](https://github.com/4KAForever11/IndexTranslate-desktop/releases/tag/rust-v1.3.0) · [原生版开发文档](rust-exe/README.md)
 
 下载 ZIP 后解压并运行 `index-native.exe`。Rust 版使用独立的版本号、数据目录和 GitHub 更新通道。下文的 2.x 下载、更新与 Python 打包说明适用于[旧版](https://github.com/4KAForever11/IndexTranslate-desktop/tree/main)。
 

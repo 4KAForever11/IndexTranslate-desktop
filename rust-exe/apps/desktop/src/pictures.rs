@@ -4,14 +4,23 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 
 fn jpeg(img: &DynamicImage, max: u32) -> Result<String, String> {
-    let scaled = if img.width().max(img.height()) > max {
-        img.thumbnail(max, max)
+    let scaled;
+    let img = if img.width().max(img.height()) > max {
+        scaled = img.thumbnail(max, max);
+        &scaled
     } else {
-        img.clone()
+        img
+    };
+    let rgb;
+    let pixels = if let Some(pixels) = img.as_rgb8() {
+        pixels
+    } else {
+        rgb = img.to_rgb8();
+        &rgb
     };
     let mut bytes = Vec::new();
     JpegEncoder::new_with_quality(&mut bytes, 90)
-        .encode_image(&scaled.to_rgb8())
+        .encode_image(pixels)
         .map_err(|e| e.to_string())?;
     Ok(format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes)))
 }
@@ -64,8 +73,24 @@ pub fn from_url(url: &str) -> Result<Value, String> {
     if bytes.len() > 16 * 1024 * 1024 {
         return Err("远程图片超过 16 MiB".into());
     }
-    let img = image::load_from_memory(&bytes).map_err(|e| format!("无法解码图片: {e}"))?;
+    let img = decode(bytes)?;
     from_dynamic(&img, "url-image")
+}
+
+fn limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits
+}
+
+pub fn decode(bytes: Vec<u8>) -> Result<DynamicImage, String> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    reader.limits(limits());
+    reader.decode().map_err(|e| format!("无法解码图片: {e}"))
 }
 
 pub fn read(mut paths: Vec<PathBuf>) -> Result<Vec<Value>, String> {
@@ -74,11 +99,7 @@ pub fn read(mut paths: Vec<PathBuf>) -> Result<Vec<Value>, String> {
     for path in paths {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let mut reader = image::ImageReader::open(&path).map_err(|e| e.to_string())?;
-        let mut limits = image::Limits::default();
-        limits.max_alloc = Some(128 * 1024 * 1024);
-        limits.max_image_width = Some(16384);
-        limits.max_image_height = Some(16384);
-        reader.limits(limits);
+        reader.limits(limits());
         let img = reader.decode().map_err(|e| format!("{name} · {e}"))?;
         items.push(from_dynamic(&img, &name)?);
     }
@@ -100,6 +121,24 @@ pub fn preview(url: &str) -> slint::Image {
         img.height(),
     ))
 }
+#[test]
+fn clipboard_formats_and_size_bounds() {
+    use image::{DynamicImage, ImageFormat};
+    for format in [ImageFormat::Bmp, ImageFormat::Png] {
+        let mut data = std::io::Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(320, 120)
+            .write_to(&mut data, format)
+            .unwrap();
+        let img = decode(data.into_inner()).unwrap();
+        let item = from_dynamic(&img, "clipboard").unwrap();
+        assert!(
+            item["image"].as_str().unwrap().len() > item["meta"]["thumb"].as_str().unwrap().len()
+        );
+    }
+    assert!(decode(vec![0; 20]).is_err());
+    assert!(decode(include_bytes!("../../../../assets/icon.png").to_vec()).is_ok());
+}
+
 #[test]
 fn import_order_and_thumbnail() {
     let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();

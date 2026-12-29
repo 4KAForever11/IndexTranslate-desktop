@@ -643,19 +643,36 @@ pub fn set_clipboard_text(text: &str) -> Result<(), String> {
     }
 }
 
-/// Read raw BMP bytes (CF_DIB) from the Windows clipboard safely with RAII unlock & close.
-pub fn clipboard_image_bmp() -> Option<Vec<u8>> {
+const CF_DIB: u32 = 8;
+fn png_format() -> u32 {
+    static PNG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PNG.get_or_init(|| unsafe {
+        windows_sys::Win32::System::DataExchange::RegisterClipboardFormatA(c"PNG".as_ptr().cast())
+    })
+}
+
+pub fn has_image() -> bool {
+    use windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    unsafe {
+        IsClipboardFormatAvailable(CF_DIB) != 0 || IsClipboardFormatAvailable(png_format()) != 0
+    }
+}
+
+pub fn clipboard_image() -> Option<Vec<u8>> {
+    let _guard = ClipboardGuard::open().ok()?;
+    read_image_format(png_format()).or_else(|| read_image_format(CF_DIB))
+}
+
+fn read_image_format(format: u32) -> Option<Vec<u8>> {
     use windows_sys::Win32::System::{
         DataExchange::{GetClipboardData, IsClipboardFormatAvailable},
         Memory::{GlobalLock, GlobalSize, GlobalUnlock},
     };
-    const CF_DIB: u32 = 8;
     unsafe {
-        if IsClipboardFormatAvailable(CF_DIB) == 0 {
+        if format == 0 || IsClipboardFormatAvailable(format) == 0 {
             return None;
         }
-        let _guard = ClipboardGuard::open().ok()?;
-        let handle = GetClipboardData(CF_DIB);
+        let handle = GetClipboardData(format);
         if handle.is_null() {
             return None;
         }
@@ -664,10 +681,21 @@ pub fn clipboard_image_bmp() -> Option<Vec<u8>> {
         if ptr.is_null() {
             return None;
         }
-        let bmp = if (40..=64 * 1024 * 1024).contains(&size) {
+        let bmp = if format != CF_DIB && (8..=64 * 1024 * 1024).contains(&size) {
+            let bytes = std::slice::from_raw_parts(ptr as *const u8, size);
+            bytes
+                .starts_with(b"\x89PNG\r\n\x1a\n")
+                .then(|| bytes.to_vec())
+        } else if format == CF_DIB && (40..=64 * 1024 * 1024).contains(&size) {
             let slice = std::slice::from_raw_parts(ptr as *const u8, size);
             let header_size = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
             let bpp = u16::from_le_bytes([slice[14], slice[15]]);
+            // BITMAPINFOHEADER stores BI_BITFIELDS masks outside the 40-byte header.
+            let masks = if header_size == 40 && slice[16..20] == 3u32.to_le_bytes() {
+                12
+            } else {
+                0
+            };
             let colors_used = u32::from_le_bytes([slice[32], slice[33], slice[34], slice[35]]);
             let palette = if colors_used > 0 {
                 colors_used.saturating_mul(4)
@@ -678,6 +706,7 @@ pub fn clipboard_image_bmp() -> Option<Vec<u8>> {
             };
             14u32
                 .checked_add(header_size)
+                .and_then(|v| v.checked_add(masks))
                 .and_then(|v| v.checked_add(palette))
                 .and_then(|offset| {
                     let total = 14u32.checked_add(size as u32)?;
@@ -716,6 +745,7 @@ fn parse_hotkey_variants() {
 }
 
 #[test]
+#[ignore = "writes to the interactive Windows clipboard"]
 fn clipboard_win32_round_trip() {
     let previous = clipboard_text().ok();
     let sample = "IndexTranslate 测试 123";
@@ -724,7 +754,4 @@ fn clipboard_win32_round_trip() {
     if let Some(prev) = previous {
         let _ = set_clipboard_text(&prev);
     }
-}
-pub fn has_image() -> bool {
-    unsafe { windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable(8) != 0 }
 }
