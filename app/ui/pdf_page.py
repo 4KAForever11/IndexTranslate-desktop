@@ -142,6 +142,10 @@ class PdfPage(PageWidget):
             self.open_paths(paths)
 
     def refresh(self, selected=""):
+        if self._active and self._active[0] not in self.batch._jobs:
+            self._clock.stop()
+            self._active = None
+            self._stream = ""
         selected = selected or self.jobs.currentData()
         self.jobs.blockSignals(True)
         self.jobs.clear()
@@ -267,7 +271,7 @@ class PdfPage(PageWidget):
             self.controls()
 
     def controls(self):
-        busy = self.batch._queued > 0 or self.batch.runner.isRunning()
+        busy = self.batch.runner.busy
         loaded = bool(self.units)
         outdated = needs_pdf_update(self.host.extensions)
         ready = self.host.extensions.is_enabled(PDF_ID) and not outdated

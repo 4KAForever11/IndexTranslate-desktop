@@ -9,6 +9,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -267,6 +268,79 @@ class RunnerTests(unittest.TestCase):
         runner.resume()
         self.assertTrue(_pump(lambda: len(fake.calls) == 3, 20.0))
         runner.wait(3000)
+
+    def test_paused_clear_and_restart_from_batch_page(self):
+        from app.ui import batch_page
+        with patch.object(batch_page, "data_dir", return_value=self._tmp.name):
+            page = batch_page.BatchPage()
+        self.addCleanup(page.shutdown)
+        fake = self._install(FakePipeline(delay=0.15))
+        path = Path(self._tmp.name) / "long.txt"
+        path.write_text("a" * 37000, encoding="utf-8")
+        page.model_combo.setCurrentIndex(0)
+        page.add_paths([path])
+        self.assertEqual(page.table.rowCount(), 4)
+        page.start_button.click()
+        self.assertTrue(_pump(lambda: bool(fake.calls)))
+        page.pause_button.click()
+        self.assertTrue(page.clear_button.isEnabled())
+        self.assertTrue(page.stop_button.isEnabled())
+        with patch.object(batch_page.MessageBox, "exec", return_value=True):
+            page.clear_button.click()
+        self.assertTrue(_pump(lambda: not page.runner.isRunning()))
+        self.assertFalse(page.runner.paused)
+        self.assertEqual(page.db.jobs(), [])
+        self.assertTrue(path.exists())
+        page.add_paths([path])
+        page.table.selectRow(1)
+        page._set_filter("failed")
+        page._set_filter("all")
+        self.assertFalse(page.remove_units_button.isEnabled())
+        from PyQt6.QtCore import QItemSelectionModel
+        flags = QItemSelectionModel.SelectionFlag
+        for row in (1, 3):
+            page.table.selectionModel().select(page.table.model().index(row, 0), flags.Select | flags.Rows)
+        with patch.object(batch_page.MessageBox, "exec", return_value=True):
+            page.remove_units_button.click()
+        self.assertEqual([u.unit_index for u in page._units], [0, 2])
+        page.start_button.click()
+        self.assertTrue(_pump(lambda: len(fake.calls) == 2))
+        page.stop_button.click()
+        self.assertTrue(_pump(lambda: not page.runner.isRunning()))
+        self.assertEqual(page.db.counts(page._selected)["pending"], 2)
+        self.assertTrue(page.start_button.isEnabled())
+
+    def test_remove_active_and_waiting_jobs_preserves_paused_survivor(self):
+        jobs = [self._job(n) for n in (3, 2, 1)]
+        runner = BatchJobRunner(self.db)
+        self.addCleanup(runner.stop)
+        fake = self._install(FakePipeline(delay=0.15))
+        for job in jobs:
+            runner.enqueue(job)
+        self.assertTrue(_pump(lambda: bool(fake.calls)))
+        runner.pause()
+        runner.remove(jobs[0])
+        runner.remove(jobs[1])
+        self.assertTrue(_pump(lambda: runner.current_job == jobs[2]))
+        self.assertTrue(runner.paused)
+        runner.resume()
+        self.assertTrue(runner.wait(3000))
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(self.db.counts(jobs[2])["done"], 1)
+        self.assertEqual(len(self.db.jobs()), 1)
+
+    def test_remove_active_segments_drops_late_response(self):
+        job = self._job(4)
+        runner = BatchJobRunner(self.db)
+        self.addCleanup(runner.stop)
+        fake = self._install(FakePipeline(delay=0.1))
+        runner.enqueue(job)
+        self.assertTrue(_pump(lambda: len(fake.calls) == 2))
+        runner.remove(job, {1, 2})
+        self.assertTrue(runner.wait(3000))
+        self.assertEqual([r.text for r in fake.calls], ["line 1", "line 2", "line 4"])
+        self.assertEqual([u.unit_index for u in self.db.units(job)], [0, 3])
+        self.assertEqual(self.db.counts(job)["done"], 2)
 
     def test_stop_returns_current_unit_to_pending(self) -> None:
         job_id = self._job(5)

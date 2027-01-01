@@ -83,7 +83,23 @@ class ResponseHandle:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._response: httpx.Response | None = None
+        self._socket = None
         self._cancelled = False
+
+    def trace(self, event: str, info: dict) -> None:
+        # Catch cancellation before response headers, including non-streaming POSTs.
+        if event.endswith((".connect_tcp.complete", ".start_tls.complete")):
+            with self._lock:
+                self._socket = info["return_value"].get_extra_info("socket")
+                if self._cancelled:
+                    self._interrupt()
+
+    def _interrupt(self) -> None:
+        if self._socket is not None:
+            try:
+                self._socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def bind(self, response: httpx.Response) -> bool:
         """Attach the live response. Returns True when cancel already happened."""
@@ -94,6 +110,7 @@ class ResponseHandle:
     def cancel(self) -> None:
         with self._lock:
             self._cancelled = True
+            self._interrupt()
             response = self._response
         if response is not None:
             try:

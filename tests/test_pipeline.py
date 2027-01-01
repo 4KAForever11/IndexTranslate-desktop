@@ -24,7 +24,7 @@ import call_api  # reference implementation, parity baseline
 
 from app.core.cache_db import TranslationCacheDB
 from app.core.engines import EngineRegistry, IndexTranslateEngine
-from app.core.http_client import new_client
+from app.core.http_client import ResponseHandle, new_client
 from app.core.models import RetryableEngineError, TranslateChunk, TranslateRequest
 from app.core.pipeline import TranslationPipeline
 from app.core.rate_limiter import RateLimiter
@@ -254,6 +254,28 @@ class ClientSetupTests(unittest.TestCase):
 
 class FallbackTests(_PipelineBase):
     mode = "429_then_ok"
+
+    def test_cancel_during_response_headers(self):
+        self.handler.delay = 5
+        pipeline = self.make_pipeline()
+        for stream in (False, True):
+            self.handler.calls.clear()
+            req = self.request()
+            req.stream = stream
+            cancel = threading.Event()
+            handle = req.extra["handle"] = ResponseHandle()
+            result = []
+            thread = threading.Thread(target=lambda: result.extend(pipeline.execute_stream(req, cancel)))
+            thread.start()
+            deadline = time.monotonic() + 3
+            while not self.handler.calls and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(self.handler.calls)
+            cancel.set()
+            handle.cancel()
+            thread.join(1)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(result, [])
 
     def test_read_timeout_advances_without_waiting_twice(self) -> None:
         self.handler.mode = "slow_primary"

@@ -9,9 +9,8 @@
 
 from __future__ import annotations
 
-import queue
+from collections import deque
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
@@ -51,7 +50,8 @@ class BatchJobRunner(QThread):
     def __init__(self, db: BatchJobDB, parent=None) -> None:
         super().__init__(parent)
         self._db = db
-        self._queue: queue.Queue[tuple[str, set[int] | None]] = queue.Queue()
+        self._queue: deque[tuple[str, set[int] | None]] = deque()
+        self._abort_job = threading.Event()
         self._stop = threading.Event()
         self._resume = threading.Event()
         self._resume.set()
@@ -65,14 +65,54 @@ class BatchJobRunner(QThread):
     # -------------------------------------------------------------- public API
     def enqueue(self, job_id: str, indices: set[int] | None = None) -> None:
         """把任务排进队列；线程会在后台自动开始处理。"""
-        self._stop.clear()
-        self._queue.put((job_id, indices))
+        with self._unit_lock:
+            self._stop.clear()
+            self._queue.append((job_id, indices))
         if not self.isRunning():
             self.start()
 
     def _restart_if_queued(self):
-        if not self._stop.is_set() and not self.isRunning() and not self._queue.empty():
+        if not self._stop.is_set() and not self.isRunning() and self._queue:
             self.start()
+
+    @property
+    def busy(self) -> bool:
+        with self._unit_lock:
+            return bool(self._current_job or self._queue)
+
+    def cancel_all(self, *, clear=False) -> None:
+        """Discard queued work without waiting for the network on the GUI thread."""
+        with self._unit_lock:
+            self._queue.clear()
+            self._abort_job.set()
+            self._cancel.set()
+            handle = self._handle
+            self._resume.set()
+            if clear:
+                self._db.clear()
+        if handle:
+            handle.cancel()
+
+    def remove(self, job_id: str, indices: set[int] | None = None) -> None:
+        """Keep surviving unit IDs stable, even for a snapshot already being translated."""
+        handle = None
+        with self._unit_lock:
+            if indices is None:
+                self._queue = deque(entry for entry in self._queue if entry[0] != job_id)
+                if self._current_job == job_id:
+                    self._abort_job.set()
+                self._db.delete_job(job_id)
+            else:
+                self._db.delete_units(job_id, indices)
+            if self._active and self._active[0] == job_id and (
+                indices is None or self._active[1] in indices
+            ):
+                self._cancel.set()
+                handle = self._handle
+            if not self._queue and (self._abort_job.is_set() or not self._current_job):
+                self._resume.set()
+        if handle:
+            handle.cancel()
 
     def set_unit_paused(self, job_id, index, paused):
         with self._unit_lock:
@@ -108,11 +148,7 @@ class BatchJobRunner(QThread):
     def stop(self, *, wait_ms: int = 5000) -> None:
         """取消当前请求并结束线程；未完成单元留在 pending，可继续。"""
         self._stop.set()
-        self._cancel.set()
-        handle = self._handle
-        if handle:
-            handle.cancel()
-        self._resume.set()
+        self.cancel_all()
         if self.isRunning():
             self.wait(wait_ms)
 
@@ -124,16 +160,19 @@ class BatchJobRunner(QThread):
     # ------------------------------------------------------------------- thread
     def run(self) -> None:  # noqa: D401 - QThread entry
         while not self._stop.is_set():
+            with self._unit_lock:
+                if not self._queue:
+                    self._resume.set()
+                    break
+                job_id, indices = self._queue.popleft()
+                self._current_job = job_id
+                self._abort_job.clear()
             try:
-                job_id, indices = self._queue.get(timeout=0.2)
-            except queue.Empty:
-                if not self._queue.empty():
-                    continue
-                break
-            if self._stop.is_set():
-                break
-            self._process_job(job_id, indices)
-        self._current_job = ""
+                self._process_job(job_id, indices)
+            finally:
+                with self._unit_lock:
+                    self._current_job = ""
+                self.jobFinished.emit(job_id)
 
     # --------------------------------------------------------------------- jobs
     def _process_job(self, job_id: str, indices: set[int] | None = None) -> None:
@@ -144,10 +183,8 @@ class BatchJobRunner(QThread):
                    [u for u in self._db.units(job_id) if u.unit_index in indices])
         if not pending:
             self._db.set_status(job_id, STATUS_PENDING if self._db.counts(job_id)["paused"] else "done")
-            self.jobFinished.emit(job_id)
             return
 
-        self._current_job = job_id
         self._db.set_status(job_id, STATUS_RUNNING)
         self.jobStarted.emit(job_id)
         counts = self._db.counts(job_id)
@@ -162,18 +199,16 @@ class BatchJobRunner(QThread):
             counts = self._db.counts(job_id)
             self.jobProgress.emit(job_id, counts["done"], counts["failed"], counts["total"])
 
-        stopped = self._stop.is_set() or counts["pending"] or counts["running"] or counts["paused"]
+        counts = self._db.counts(job_id)
+        stopped = counts["pending"] or counts["running"] or counts["paused"]
         self._db.set_status(job_id, STATUS_PENDING if stopped else "done")
-        self.jobFinished.emit(job_id)
-        self._current_job = ""
 
     def _wait_while_paused(self) -> bool:
         """暂停时在这里等待；返回 False 表示被要求退出。"""
-        while not self._resume.is_set():
-            if self._stop.is_set():
+        while not self._resume.wait(0.05):
+            if self._stop.is_set() or self._abort_job.is_set():
                 return False
-            time.sleep(0.05)
-        return not self._stop.is_set()
+        return not self._stop.is_set() and not self._abort_job.is_set()
 
     # -------------------------------------------------------------------- units
     def _translate_unit(self, job: dict[str, Any], unit: TranslationUnit) -> None:
@@ -185,7 +220,7 @@ class BatchJobRunner(QThread):
             current = self._db.unit(job_id, index)
             if not current or current.status == STATUS_PAUSED or (pdf and current.status == STATUS_DONE):
                 return
-            if self._stop.is_set():
+            if self._stop.is_set() or self._abort_job.is_set():
                 return
             self._active = (job_id, index)
             self._cancel = threading.Event()
@@ -226,7 +261,8 @@ class BatchJobRunner(QThread):
         with self._unit_lock:
             self._active = self._handle = None
             if self._cancel.is_set():
-                if self._db.unit(job_id, index).status != STATUS_RUNNING:
+                current = self._db.unit(job_id, index)
+                if not current or current.status != STATUS_RUNNING:
                     return
                 status, message = STATUS_PENDING, ""
             if status == STATUS_DONE:

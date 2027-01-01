@@ -163,9 +163,15 @@ class IndexTranslateEngine(BaseEngine):
         for attempt in (0, 1):
             try:
                 deadline = FirstTokenDeadline(req.extra.get("first_token_timeout", 0))
+                def trace(event, info):
+                    if handle is not None:
+                        handle.trace(event, info)
+                    if deadline.seconds:
+                        deadline.trace(event, info)
+
+                extensions = {"trace": trace} if handle is not None or deadline.seconds else {}
                 with new_client(timeout) as client, closing(deadline):
                     if req.stream:
-                        extensions = {"trace": deadline.trace} if deadline.seconds else {}
                         with client.stream("POST", url, json=payload, headers=headers, extensions=extensions) as response:
                             if handle is not None and handle.bind(response):
                                 return
@@ -197,7 +203,7 @@ class IndexTranslateEngine(BaseEngine):
                         yield self._chunk("", req, done=True)
                         return
 
-                    response = client.post(url, json=payload, headers=headers)
+                    response = client.post(url, json=payload, headers=headers, extensions=extensions)
                     if response.status_code >= 400:
                         raise error_for_status(response.status_code, response.text)
                     text = strip_think(read_json_text(response))

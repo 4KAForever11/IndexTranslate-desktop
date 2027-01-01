@@ -183,6 +183,13 @@ class BatchJobDB:
             self._conn.execute("DELETE FROM batch_jobs WHERE job_id = ?", (job_id,))
             self._conn.commit()
 
+    def delete_units(self, job_id: str, indices: set[int]) -> None:
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "DELETE FROM batch_units WHERE job_id = ? AND unit_index = ?",
+                [(job_id, i) for i in indices],
+            )
+
     def clear(self) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM batch_units")

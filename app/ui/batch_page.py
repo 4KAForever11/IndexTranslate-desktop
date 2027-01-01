@@ -241,9 +241,6 @@ class BatchPage(PageWidget):
         self._filter = "all"
         self._units: list[TranslationUnit] = []
         self._loading = False
-        # 已排入队列但还没跑完的任务数：runner.current_job 只有在真正开跑后才有值，
-        # 用它判断"忙碌"会让「暂停」在排队阶段一直是灰的。
-        self._queued = 0
         self._pdf_worker = None
         self._build_ui()
         self._connect_runner()
@@ -285,7 +282,13 @@ class BatchPage(PageWidget):
 
         left = QVBoxLayout()
         left.setSpacing(8)
-        left.addWidget(MutedLabel("任务", size=12))
+        jobs_header = QHBoxLayout()
+        jobs_header.addWidget(MutedLabel("任务", size=12))
+        jobs_header.addStretch()
+        self.remove_button = PushButton(FluentIcon.DELETE, "移除任务")
+        self.remove_button.clicked.connect(self.remove_job)
+        jobs_header.addWidget(self.remove_button)
+        left.addLayout(jobs_header)
         self.job_area = SmoothScrollArea()
         self.job_area.setWidgetResizable(True)
         self.job_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -318,6 +321,10 @@ class BatchPage(PageWidget):
             filters.addWidget(button)
         self.filter_buttons["all"].setChecked(True)
         filters.addStretch(1)
+        self.remove_units_button = PushButton("移除选段")
+        self.remove_units_button.setToolTip("从当前文档移除选中的分段（可多选）")
+        self.remove_units_button.clicked.connect(self.remove_units)
+        filters.addWidget(self.remove_units_button)
         self.review_button = TogglePushButton(tr("review.open"))
         self.review_button.clicked.connect(self._toggle_review)
         self.import_button = PushButton(tr("review.import"))
@@ -329,6 +336,7 @@ class BatchPage(PageWidget):
         right.addLayout(filters)
 
         self.table = self._build_table()
+        self.table.itemSelectionChanged.connect(self._selection_changed)
         right.addWidget(self.table, 1)
         self.drawer = ReviewDrawer(self)
         self.drawer.retry.connect(lambda index: self._retry({index}))
@@ -384,16 +392,19 @@ class BatchPage(PageWidget):
 
         actions.addStretch(1)
         self.start_button = PrimaryPushButton("开始翻译")
-        self.start_button.setFixedWidth(112)
+        self.start_button.setFixedWidth(90)
         self.pause_button = PushButton("暂停")
-        self.pause_button.setFixedWidth(72)
+        self.pause_button.setFixedWidth(62)
+        self.stop_button = PushButton("终止")
+        self.stop_button.setFixedWidth(62)
+        self.stop_button.setToolTip("终止整个队列，保留已完成的译文")
         self.pause_button.setEnabled(False)
         self.retry_button = PushButton(FluentIcon.SYNC, "重试失败")
         self.retry_button.setToolTip("仅重试当前任务中失败的单元")
         self.retry_button.setFixedWidth(104)
         self.export_button = PushButton(FluentIcon.SAVE, "导出")
         self.export_button.setFixedWidth(88)
-        for button in (self.start_button, self.pause_button, self.retry_button, self.export_button):
+        for button in (self.start_button, self.pause_button, self.stop_button, self.retry_button, self.export_button):
             actions.addWidget(button)
         outer.addLayout(actions)
 
@@ -402,6 +413,7 @@ class BatchPage(PageWidget):
         self.clear_button.clicked.connect(self.clear)
         self.start_button.clicked.connect(self.start)
         self.pause_button.clicked.connect(self.toggle_pause)
+        self.stop_button.clicked.connect(self.stop_queue)
         self.retry_button.clicked.connect(self.retry_failed)
         self.export_button.clicked.connect(self.export)
         self.src_combo.currentIndexChanged.connect(self._on_lang_changed)
@@ -431,7 +443,7 @@ class BatchPage(PageWidget):
                 item.setTextAlignment(_ALIGN_LEFT)
         table.verticalHeader().setVisible(False)
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         if hasattr(table, "setBorderRadius"):
             table.setBorderRadius(10)
@@ -665,18 +677,49 @@ class BatchPage(PageWidget):
         if not self.add_paths([folder]):
             self._warn("没有可翻译的文件", "该文件夹里没有受支持的文件。")
 
+    def stop_queue(self) -> None:
+        self.runner.cancel_all()
+        self._refresh_actions()
+        self.unit_state.setText("已终止队列，已完成的译文保留。")
+
     def clear(self) -> None:
-        if self.runner.current_job:
-            self._warn("正在翻译", "请先点「暂停」再清空。")
+        if not self._jobs or not MessageBox(
+            "清空全部任务", f"将终止队列并删除全部 {len(self._jobs)} 个任务及其译文。不会删除源文件。", self.window()
+        ).exec():
             return
-        if not self._jobs:
-            return
-        for job_id in list(self._jobs):
-            self.db.delete_job(job_id)
+        self.runner.cancel_all(clear=True)
         self._selected = ""
-        self._queued = 0
         self.reload_jobs()
         self.changed.emit()
+
+    def remove_job(self) -> None:
+        job_id = self._selected
+        if job_id and MessageBox(
+            "移除任务", f"删除「{self._jobs[job_id]['title']}」及其译文？其他任务和源文件不受影响。", self.window()
+        ).exec():
+            self.runner.remove(job_id)
+            self.reload_jobs()
+            self.changed.emit()
+
+    def _selection_changed(self) -> None:
+        self.remove_units_button.setEnabled(self.table.selectionModel().hasSelection())
+
+    def remove_units(self) -> None:
+        job_id = self._selected
+        if self._jobs.get(job_id, {}).get("parser_id") != "markdown":
+            return
+        visible = self._visible_units()
+        indices = {visible[item.row()].unit_index for item in self.table.selectionModel().selectedRows()}
+        if not indices:
+            return
+        if len(indices) == len(self._units):
+            self.remove_job()
+            return
+        if MessageBox("移除选段", f"移除选中的 {len(indices)} 段及其译文？导出时将省略这些段落，源文件不变。", self.window()).exec():
+            self.runner.remove(job_id, indices)
+            self.table.clearSelection()
+            self.reload_jobs()
+            self.changed.emit()
 
     # --------------------------------------------------------------------- run
     def start(self, *, only=None) -> None:
@@ -699,7 +742,6 @@ class BatchPage(PageWidget):
                 return
             self._warn("已经全部完成", "如需重翻，先点「重试失败」，或清空后重新添加。")
             return
-        self._queued += queued
         self._refresh_actions()
         self.unit_state.setText(f"已排入 {queued} 个任务")
 
@@ -728,10 +770,9 @@ class BatchPage(PageWidget):
         self._retry({u.unit_index for u in self._units if u.warn and u.meta.get("mapping")})
 
     def _retry(self, indices):
-        if not indices or self._queued or self.runner.current_job:
+        if not indices or self.runner.busy:
             return
         self.runner.enqueue(self._selected, indices)
-        self._queued += 1
         self._refresh_actions()
 
     # ------------------------------------------------------------------ runner
@@ -759,6 +800,8 @@ class BatchPage(PageWidget):
         self._update_unit_state()
 
     def _on_job_progress(self, job_id: str, done: int, failed: int, total: int) -> None:
+        if job_id not in self._jobs or total != self._counts[job_id]["total"]:
+            return
         self._counts[job_id] = {
             **self._counts.get(job_id, {}),
             "total": total,
@@ -772,10 +815,11 @@ class BatchPage(PageWidget):
         self._update_unit_state()
 
     def _on_job_finished(self, job_id: str) -> None:
-        self._queued = max(0, self._queued - 1)
         job = self.db.job(job_id)
-        if job:
-            self._jobs[job_id] = job
+        if not job:
+            self._refresh_actions()
+            return
+        self._jobs[job_id] = job
         self._counts[job_id] = self.db.counts(job_id)
         card = self._cards.get(job_id)
         if card is not None:
@@ -787,6 +831,7 @@ class BatchPage(PageWidget):
 
     # ------------------------------------------------------------------- units
     def _load_units(self) -> None:
+        self.table.clearSelection()
         self._units = self.db.units(self._selected) if self._selected else []
         if getattr(self, "_drawer_job", None) != self._selected:
             self._drawer_job = self._selected
@@ -809,7 +854,8 @@ class BatchPage(PageWidget):
             self.drawer.display(self._units.index(visible[row]) if 0 <= row < len(visible) else 0)
         else:
             self._set_filter("all")
-            self.table.selectRow(self.drawer.index)
+            if self._is_image_job():
+                self.table.selectRow(self.drawer.index)
 
     def _is_image_job(self):
         return self._jobs.get(self._selected, {}).get("parser_id") == "image_batch"
@@ -839,6 +885,8 @@ class BatchPage(PageWidget):
         return self._units
 
     def _render_units(self) -> None:
+        # Filter changes can move an unrelated segment into a previously selected row.
+        self.table.clearSelection()
         visible = self._visible_units()
         self.table.setColumnHidden(4, self._jobs.get(self._selected, {}).get("parser_id") != "pdf")
         self._loading = True
@@ -899,7 +947,6 @@ class BatchPage(PageWidget):
         if not self.runner.set_unit_paused(job_id, index, not resume):
             return
         if resume:
-            self._queued += 1
             self.runner.enqueue(job_id, {index})
         self._counts[job_id] = self.db.counts(job_id)
         self._refresh_actions()
@@ -913,7 +960,7 @@ class BatchPage(PageWidget):
         unit = visible[row]
         if unit.status == STATUS_SKIPPED:
             return
-        if self._queued and unit.status not in (STATUS_DONE, STATUS_PAUSED):
+        if self.runner.busy and unit.status not in (STATUS_DONE, STATUS_PAUSED):
             self._warn("此段在队列中", "请暂停此段或等它翻译完成后再编辑。")
             return
         dialog = MessageBoxBase(self.window())
@@ -1037,12 +1084,15 @@ class BatchPage(PageWidget):
     # ------------------------------------------------------------------- misc
     def _refresh_actions(self) -> None:
         has_jobs = bool(self._jobs)
-        busy = self._queued > 0 or bool(self.runner.current_job)
-        self.clear_button.setEnabled(has_jobs and not busy and not self._pdf_worker)
+        busy = self.runner.busy
+        self.clear_button.setEnabled(has_jobs)
+        self.remove_button.setEnabled(bool(self._selected))
+        self.remove_units_button.setVisible(self._jobs.get(self._selected, {}).get("parser_id") == "markdown")
+        self._selection_changed()
+        self.stop_button.setEnabled(busy)
         self.start_button.setEnabled(has_jobs and not busy and not self._pdf_worker)
         self.pause_button.setEnabled(busy)
-        if not busy and self.pause_button.text() != "暂停":
-            self.pause_button.setText("暂停")
+        self.pause_button.setText("继续" if self.runner.paused and busy else "暂停")
         images = self._is_image_job()
         self.review_button.setVisible(images)
         self.import_button.setVisible(images)
