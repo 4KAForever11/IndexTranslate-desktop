@@ -51,6 +51,62 @@ async fn cancel_stream_after_first_chunk_does_not_record() {
 }
 
 #[tokio::test]
+async fn paused_parallel_queue_can_stop_or_clear_without_waiting_for_streams() {
+    use crate::batch::{Queue, jobs, run_job};
+    for action in ["stop", "clear-jobs"] {
+        let (engine, base) = mock(vec![(200, PART.into(), 5000), (200, PART.into(), 5000)]);
+        let engine = Arc::new(engine);
+        let queue = Queue::default();
+        let mut req = request();
+        req.endpoint = base;
+        req.batch_concurrency = Some(2);
+        let snapshot = jobs(&engine,&queue,json!({"op":"create","kind":"txt","title":"parallel",
+            "options":{"model":MODELS[2],"group":"","source":"auto","target":"zh","custom":true,"endpoint":req.endpoint},
+            "items":[{"text":"A"},{"text":"B"},{"text":"C"}]})).await.unwrap();
+        let id = snapshot["id"].as_str().unwrap().to_owned();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let run = run_job(&engine, &queue, id.clone(), "run".into(), req, |e| {
+            if e["delta"].is_string() {
+                tx.send(()).unwrap();
+            }
+            true
+        });
+        let control = async {
+            rx.recv().await.unwrap();
+            rx.recv().await.unwrap();
+            jobs(&engine, &queue, json!({"op":"pause","id":id}))
+                .await
+                .unwrap();
+            jobs(&engine, &queue, json!({"op":action,"id":id}))
+                .await
+                .unwrap();
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run, control) })
+                .await
+                .unwrap();
+        result.unwrap();
+        let snapshot = jobs(&engine, &queue, json!({"op":"list","id":id}))
+            .await
+            .unwrap();
+        if action == "stop" {
+            assert_eq!(snapshot["jobs"][0]["status"], "paused");
+            assert_eq!(snapshot["items"].as_array().unwrap().len(), 3);
+            assert!(
+                snapshot["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|r| r["status"] == "pending" && r["result"] == "")
+            );
+        } else {
+            assert_eq!(snapshot["jobs"], json!([]));
+            assert_eq!(snapshot["items"], json!([]));
+        }
+    }
+}
+
+#[tokio::test]
 async fn hold_only_one_of_two_active_segments() {
     use crate::batch::{Queue, jobs, run_job};
     let (engine, base) = mock(vec![
@@ -276,7 +332,11 @@ async fn repeat_text_and_image_requests_use_one_response_each() {
     assert_eq!(row["instruction"], r.instruction);
     assert_eq!(row["requestedModel"], r.model);
     r.restored_image_digest = row["imageDigest"].as_str().unwrap().into();
-    r.image = format!("data:{};base64,{}", "image/png", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+    r.image = format!(
+        "data:{};base64,{}",
+        "image/png",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    );
     let restored = run(r).await.unwrap();
     assert_eq!(restored["cached"], true);
     assert_eq!(restored["fromOriginal"], true);

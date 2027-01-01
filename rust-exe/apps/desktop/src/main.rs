@@ -564,13 +564,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return;
             }
+            if op == "remove-segments" {
+                let count = ui.get_marked_count();
+                let description = if ui.get_english() {
+                    format!("Remove {count} segments and their translations from the job and export? Removing every segment deletes the job. The source file is unchanged.")
+                } else {
+                    format!("移除选中的 {count} 段及译文？导出时将省略这些段落，移除全部分段会删除任务。源文件不变。")
+                };
+                let command = Command::capture(&ui, op.as_str(), &langs, &service);
+                if count > 0 && rfd::MessageDialog::new()
+                    .set_title("IndexTranslate").set_description(description)
+                    .set_buttons(rfd::MessageButtons::YesNo).show() == rfd::MessageDialogResult::Yes {
+                    services::dispatch(service.clone(), &ui, command);
+                }
+                return;
+            }
             if (op == "purge" || op == "clear-jobs" || (op == "delete" && ui.get_page() == 3) || op == "ext-uninstall")
                 && rfd::MessageDialog::new()
                     .set_title("IndexTranslate")
                     .set_description(if op == "purge" {
                         "清空所有历史记录？ / Clear all history?"
                     } else if op == "clear-jobs" {
-                        "清空全部批量任务及译文？ / Clear all batch jobs?"
+                        "终止并清空全部批量任务及译文？ / Stop and clear all batch jobs?"
                     } else if op == "ext-uninstall" {
                         "卸载所选扩展？ / Uninstall selected extension?"
                     } else {
@@ -660,6 +675,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let weak = w.as_weak();
     let shutdown = app.clone();
+    let mark_ui = w.as_weak();
+    w.on_mark_unit(move |row, range| {
+        use slint::Model;
+        let Some(ui) = mark_ui.upgrade() else { return };
+        let marks = ui.get_marks();
+        let anchor = ui.get_mark_anchor();
+        if row < 0 || row as usize >= marks.row_count() { return; }
+        if range && anchor >= 0 {
+            for i in anchor.min(row)..=anchor.max(row) {
+                marks.set_row_data(i as usize,true);
+            }
+        } else {
+            marks.set_row_data(row as usize,!marks.row_data(row as usize).unwrap_or(false));
+            ui.set_mark_anchor(row);
+        }
+        ui.set_marked_count(marks.iter().filter(|b| *b).count() as i32);
+    });
     w.on_select_job(move |i| {
         if let Some(ui) = weak.upgrade() {
             let Some(id) = app
@@ -673,6 +705,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             };
             ui.set_job_id(id.into());
+            ui.invoke_reset_marks();
+            ui.set_can_remove_segments(false);
             ui.set_segment("".into());
             ui.set_rows(ModelRc::default());
             ui.set_selected(-1);
@@ -740,6 +774,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let smoke = slint::Timer::default();
     if testing {
         if !live {
+            use index_parsers::DocumentParser;
+            let sample = "First paragraph.\n\nSecond paragraph.\n\nThird paragraph.";
+            let items = index_parsers::Format::Text.parse(sample, false)?;
+            runtime.block_on(index_core::batch::jobs(&shutdown.engine, &Default::default(), json!({
+                "op":"create", "title":"sample.txt", "kind":"txt", "original":sample, "items":items,
+                "options":{"source":"auto","target":"zh","model":MODELS[2],"group":""}
+            })))?;
             let mut store = shutdown.engine.store.lock().unwrap();
             for (text, result) in [
                 ("Hello".to_owned(), "你好".to_owned()),
@@ -794,6 +835,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             return;
                         }
                         hotkeys::smoke(&ui, &smoke_root);
+                    }
+                    if !live && ui.get_page() == 3 && !ui.get_pdf_mode() {
+                        assert!(ui.get_can_remove_segments());
+                        ui.invoke_mark_unit(0, false);
+                        ui.invoke_mark_unit(2, true);
+                        assert_eq!(ui.get_marked_count(),3);
+                        ui.invoke_mark_unit(1, false);
+                        assert_eq!(ui.get_marked_count(),2);
                     }
                     if let Some(folder) = env::var_os("INDEX_TRANSLATE_SMOKE_IMAGES")
                         && let Ok(frame) = ui.window().take_snapshot()

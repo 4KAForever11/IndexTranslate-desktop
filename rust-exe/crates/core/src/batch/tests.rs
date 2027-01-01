@@ -37,6 +37,106 @@ fn fixture(store: &mut Store) -> String {
 }
 
 #[test]
+fn removed_segments_preserve_utf8_offsets_and_reject_stale_selection() {
+    let mut store = Store::open(None).unwrap();
+    let queue = Queue::default();
+    let source = "甲\n~~~\nx\n~~~\n乙丙";
+    let items: Vec<_> = ["甲", "乙", "丙"]
+        .iter()
+        .map(|s| {
+            let start = source.find(s).unwrap();
+            json!({"text":s,"meta":{"byteStart":start,"byteEnd":start+s.len()}})
+        })
+        .collect();
+    let id = create(&mut store.db,&json!({"kind":"md","title":"test.md","original":source,
+        "options":{"source":"auto","target":"zh","model":"Index-Translate-2B","group":""},"items":items})).unwrap();
+    let remove = |ids: Value| json!({"op":"remove-segments","id":id,"indices":ids});
+    assert!(change(&mut store, &queue, &remove(json!([0, 9]))).is_err());
+    assert_eq!(list(&store.db, &id, true).unwrap()["original"], source);
+    let mut active = ActiveJob::default();
+    for i in 0..3 {
+        active.tasks.insert(i, CancellationToken::new());
+    }
+    let tokens = active.tasks.clone();
+    queue.0.lock().unwrap().insert(id.clone(), active);
+    change(&mut store, &queue, &remove(json!([0, 2]))).unwrap();
+    assert!(tokens[&0].is_cancelled() && tokens[&2].is_cancelled());
+    assert!(!tokens[&1].is_cancelled());
+    finish(&mut store.db, &id, 0, Some(Ok(json!({"text":"late"}))), &[]).unwrap();
+    let snapshot = list(&store.db, &id, true).unwrap();
+    assert_eq!(snapshot["jobs"][0]["total"], 1);
+    assert_eq!(snapshot["original"], "\n~~~\nx\n~~~\n乙");
+    let row = &snapshot["items"][0];
+    assert_eq!(row["index"], 1);
+    assert_eq!(row["meta"]["byteStart"], 11);
+    assert_eq!(row["meta"]["byteEnd"], 14);
+    assert_eq!(
+        change(&mut store, &queue, &remove(json!([1]))).unwrap()["jobs"],
+        json!([])
+    );
+}
+
+#[test]
+fn pause_stop_and_clear_cancel_only_the_intended_work() {
+    let mut store = Store::open(None).unwrap();
+    let queue = Queue::default();
+    let first = fixture(&mut store);
+    let second = fixture(&mut store);
+    let a = CancellationToken::new();
+    let b = CancellationToken::new();
+    for (id, t) in [(&first, &a), (&second, &b)] {
+        let mut job = ActiveJob::default();
+        job.tasks.insert(1, t.clone());
+        queue.0.lock().unwrap().insert(id.clone(), job);
+        store
+            .db
+            .execute(
+                "UPDATE batch_units SET status='running' WHERE job_id=? AND unit_index<2",
+                [id],
+            )
+            .unwrap();
+        finish(&mut store.db, id, 0, Some(Ok(json!({"text":"saved"}))), &[]).unwrap();
+    }
+    change(&mut store, &queue, &json!({"op":"pause","id":first})).unwrap();
+    assert!(!a.is_cancelled());
+    change(&mut store, &queue, &json!({"op":"stop","id":first})).unwrap();
+    assert!(a.is_cancelled() && !b.is_cancelled());
+    finish(
+        &mut store.db,
+        &first,
+        1,
+        Some(Ok(json!({"text":"late"}))),
+        &[],
+    )
+    .unwrap();
+    let snapshot = list(&store.db, &first, false).unwrap();
+    assert_eq!(snapshot["items"][0]["result"], "saved");
+    assert_eq!(snapshot["items"][1]["status"], "pending");
+    assert_eq!(snapshot["items"][1]["result"], "");
+    change(&mut store, &queue, &json!({"op":"delete","id":first})).unwrap();
+    assert_eq!(
+        list(&store.db, &second, false).unwrap()["jobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    change(&mut store, &queue, &json!({"op":"pause","id":second})).unwrap();
+    change(&mut store, &queue, &json!({"op":"clear-jobs"})).unwrap();
+    assert!(b.is_cancelled());
+    for table in ["batch_jobs", "documents", "batch_units", "images"] {
+        assert_eq!(
+            store
+                .db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
 fn restart_skips_finished_and_held_units() {
     let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let mut store = Store::open(Some(dir.path())).unwrap();

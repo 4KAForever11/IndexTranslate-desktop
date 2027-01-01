@@ -471,6 +471,18 @@ slint::slint! {
         in-out property <string> meaning;
         in-out property <string> group-name: "默认";
         in-out property <string> job-id;
+        in-out property <bool> batch-running;
+        in-out property <string> batch-control;
+        in-out property <bool> can-remove-segments;
+        in-out property <[bool]> marks;
+        in-out property <int> marked-count;
+        in-out property <int> mark-anchor: -1;
+        callback mark-unit(int, bool);
+        public function reset-marks() {
+            root.marks = [];
+            root.marked-count = 0;
+            root.mark-anchor = -1;
+        }
         in-out property <string> job-title;
         in-out property <string> review;
         in property <image> preview;
@@ -505,6 +517,8 @@ slint::slint! {
             root.page = i == 7 ? 3 : i;
             root.comparison = i == 7;
             root.job-id = "";
+            root.can-remove-segments = false;
+            root.reset-marks();
             root.rows = []; root.review = ""; root.segment = "";
             root.history-items = []; root.history-detail = false;
             root.selected = -1; root.keyword = ""; root.history-page = 0;
@@ -1125,18 +1139,23 @@ slint::slint! {
                         Button { text: root.pdf-mode ? root.tr("+ 打开 PDF", "+ Open PDF") : root.tr("+ 添加文件", "+ Add files"); primary: true; enabled: !root.busy; clicked => { root.action(root.pdf-mode ? "pdf-import" : "import"); } }
                         FluentSwitch { label: root.tr("导入保留版式 (OCR)", "Layout OCR"); checked <=> root.preserve-layout; enabled: !root.busy; }
                         if !root.pdf-mode : Button { text: root.tr("+ 添加文件夹", "+ Add folder"); enabled: !root.busy; clicked => { root.action("import-folder"); } }
-                        if !root.pdf-mode : Button { text: root.tr("删除任务", "Delete job"); enabled: !root.busy && root.job-id != ""; clicked => { root.action("delete"); } }
-                        if !root.pdf-mode : Button { text: root.tr("清空队列", "Clear all"); enabled: !root.busy; clicked => { root.action("clear-jobs"); } }
+                        if !root.pdf-mode : Button { text: root.tr("移除任务", "Delete job"); enabled: (!root.busy || root.batch-running) && root.job-id != ""; clicked => { root.action("delete"); } }
+                        if !root.pdf-mode : Button { text: root.tr("清空队列", "Clear all"); enabled: (!root.busy || root.batch-running) && root.jobs.length > 0; clicked => { root.action("clear-jobs"); } }
                     }
                     if root.page == 3 : HorizontalLayout {
                         spacing: 6px;
                         Button { text: root.tr("开始 / 继续", "Resume"); primary: true; enabled: !root.busy && root.job-id != ""; clicked => { root.action("run"); } }
-                        Button { text: root.tr("暂停", "Pause"); enabled: root.busy-page == 3; clicked => { root.action("pause"); } }
-                        Button { text: root.tr("停止", "Stop"); enabled: root.busy-page == 3; clicked => { root.action("stop"); } }
+                        Button { text: root.tr("暂停", "Pause"); enabled: root.batch-running && root.batch-control == ""; clicked => { root.action("pause"); } }
+                        Button { text: root.tr("终止", "Stop"); enabled: root.batch-running && root.batch-control != "stop"; clicked => { root.action("stop"); } }
                         Button { text: root.tr("重试失败", "Retry"); enabled: !root.busy && root.job-id != ""; clicked => { root.action("failed"); } }
                         Button { text: root.tr("重翻告警", "Warnings"); enabled: !root.busy && root.job-id != ""; clicked => { root.action("warn"); } }
                         FluentSwitch { label: root.tr("双语对照", "Bilingual"); checked <=> root.dual; }
                         Button { text: root.tr("导出", "Export"); enabled: root.job-id != ""; clicked => { root.action("export"); } }
+                        if root.can-remove-segments : Button {
+                            text: root.tr("移除选段", "Remove") + " (" + root.marked-count + ")";
+                            enabled: root.marked-count > 0 && (!root.busy || root.batch-running);
+                            clicked => { root.action("remove-segments"); }
+                        }
                         Rectangle { horizontal-stretch: 1; }
                     }
                     if root.page == 3 && !root.pdf-mode : HorizontalLayout {
@@ -1144,7 +1163,7 @@ slint::slint! {
                         for flabel[i] in [root.tr("全部", "All"), root.tr("待翻", "Pending"), root.tr("失败", "Failed"), root.tr("占位符告警", "Warnings"), root.tr("已完成", "Done")] : Chip {
                             label: flabel;
                             active: root.batch-filter == i;
-                            clicked => { root.batch-filter = i; root.action("refresh"); }
+                            clicked => { root.reset-marks(); root.batch-filter = i; root.action("refresh"); }
                         }
                         Rectangle { horizontal-stretch: 1; }
                         Chip { label: root.tr("长文对照", "Compare"); active: root.comparison; clicked => { root.comparison = !root.comparison; } }
@@ -1219,7 +1238,7 @@ slint::slint! {
                                 width: 100%; height: 100%;
                                 for title[i] in root.jobs : Rectangle {
                                     height: 40px;
-                                    Button { x: 6px; y: 4px; width: parent.width - 12px; height: 32px; text: title; enabled: !root.busy; clicked => { root.select-job(i); } }
+                                    Button { x: 6px; y: 4px; width: parent.width - 12px; height: 32px; text: title; enabled: !root.busy || root.batch-running; clicked => { root.select-job(i); } }
                                 }
                             }
                         }
@@ -1231,9 +1250,25 @@ slint::slint! {
                                     background: root.selected == i ? Theme.accent-soft : mod(i, 2) == 0 ? Theme.card-bg : Theme.card-alt;
                                     animate background { duration: 110ms; easing: ease-out; }
                                     height: 58px; clip: true;
-                                    Text { x: 12px; width: parent.width - 24px; height: 100%; text: value; color: Theme.text; font-size: 12px; wrap: word-wrap; overflow: elide; vertical-alignment: center; }
+                                    if root.can-remove-segments : CheckBox {
+                                        x: 8px; y: (parent.height - self.height) / 2;
+                                        checked: root.marks[i];
+                                        toggled => { root.mark-unit(i, false); }
+                                    }
+                                    Text { x: root.can-remove-segments ? 40px : 12px; width: parent.width - self.x - 12px; height: 100%; text: value; color: Theme.text; font-size: 12px; wrap: word-wrap; overflow: elide; vertical-alignment: center; }
                                     Divider { y: parent.height - 1px; }
                                     TouchArea {
+                                        x: root.can-remove-segments ? 38px : 0px;
+                                        width: parent.width - self.x;
+                                        pointer-event(e) => {
+                                            if root.can-remove-segments && e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                                                if e.modifiers.control || e.modifiers.shift {
+                                                    root.mark-unit(i, e.modifiers.shift);
+                                                } else {
+                                                    root.mark-anchor = i;
+                                                }
+                                            }
+                                        }
                                         clicked => { root.selected = i; root.choose(i); }
                                         double-clicked => {
                                             if root.page == 3 { root.comparison = true; }

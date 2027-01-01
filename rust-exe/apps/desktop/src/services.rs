@@ -221,7 +221,17 @@ impl Command {
         } else {
             Value::Null
         };
-        let selected = if matches!(
+        let selected = if op == "remove-segments" {
+            let rows = app.rows.lock().unwrap();
+            Value::Array(
+                w.get_marks()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, marked)| *marked)
+                    .map(|(i, _)| rows[i]["index"].clone())
+                    .collect(),
+            )
+        } else if matches!(
             op,
             "delete" | "restore" | "one" | "edit" | "hold" | "resume"
         ) {
@@ -1088,11 +1098,12 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
         "stop" => {
             engine::cancel(&app.engine, "main".into());
             engine::cancel(&app.engine, "probe".into());
-            c.job = app.active_job.lock().unwrap().clone();
-            if c.job.is_empty() {
+            let active = app.active_job.lock().unwrap().clone();
+            if active.is_empty() {
                 return Ok(Value::Null);
             }
-            return batch::jobs(&app.engine, &app.queue, json!({"op":"stop","id":c.job})).await;
+            batch::jobs(&app.engine, &app.queue, json!({"op":"stop","id":active})).await?;
+            return Ok(Value::Null);
         }
         "proxy" | "stats" | "clear" => {
             let op = if op == "proxy" {
@@ -1306,23 +1317,13 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
         }
         3 => {
             match op {
-                "clear-jobs" => {
-                    let list =
-                        batch::jobs(&app.engine, &app.queue, json!({"op":"list","id":""})).await?;
-                    if let Some(jobs) = list["jobs"].as_array() {
-                        for j in jobs {
-                            if let Some(id) = j["id"].as_str() {
-                                let _ = batch::jobs(
-                                    &app.engine,
-                                    &app.queue,
-                                    json!({"op":"delete","id":id}),
-                                )
-                                .await;
-                            }
-                        }
+                "pause" => {
+                    let active = app.active_job.lock().unwrap().clone();
+                    if !active.is_empty() {
+                        batch::jobs(&app.engine, &app.queue, json!({"op":"pause","id":active}))
+                            .await?;
                     }
-                    c.job.clear();
-                    app.engine.store.lock().unwrap().shrink_memory();
+                    return Ok(Value::Null);
                 }
                 "import" | "pdf-import" | "import-folder" => {
                     if op == "pdf-import" {
@@ -1444,14 +1445,29 @@ async fn apply(app: &App, ui: &Weak<Desktop>, mut c: Command) -> Result<Value, S
                 }
                 _ => {}
             }
-            let mut data=batch::jobs(&app.engine,&app.queue,json!({"op":op,"id":c.job,"index":c.selected["index"],"label":c.selected["label"],"result":c.review})).await?;
+            let action = if op == "remove-segments" {
+                json!({"op":op,"id":c.job,"indices":c.selected})
+            } else {
+                json!({"op":op,"id":c.job,"index":c.selected["index"],"label":c.selected["label"],"result":c.review})
+            };
+            let mut data = batch::jobs(&app.engine, &app.queue, action).await?;
+            if op == "clear-jobs" {
+                app.engine.store.lock().unwrap().shrink_memory();
+            }
             if c.pdf_mode {
                 data["jobs"]
                     .as_array_mut()
                     .ok_or("任务列表无效")?
                     .retain(|v| v["kind"] == "pdf" && v["model"] == LONG);
             }
-            if c.job.is_empty() && data["jobs"][0]["id"].is_string() {
+            if !data["jobs"]
+                .as_array()
+                .is_some_and(|jobs| jobs.iter().any(|j| j["id"] == data["id"]))
+            {
+                data["id"] = json!("");
+                data["items"] = json!([]);
+            }
+            if data["id"] == "" && data["jobs"][0]["id"].is_string() {
                 let jobs = data["jobs"].take();
                 data = batch::jobs(
                     &app.engine,
@@ -1660,6 +1676,17 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
     }
     let op = c.op.clone();
     let page = c.page;
+    if ui.get_batch_running() && matches!(op.as_str(), "stop" | "pause" | "clear-jobs") {
+        ui.set_batch_control(op.as_str().into());
+        ui.set_status(
+            if op == "pause" {
+                "正在暂停，等待当前分段完成 / Pausing"
+            } else {
+                "正在终止 / Stopping"
+            }
+            .into(),
+        );
+    }
     if op == "restore" {
         if c.selected.is_null() || ui.get_busy() {
             return;
@@ -1769,6 +1796,8 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
             return;
         }
         ui.set_busy(true);
+        ui.set_batch_running(matches!(op.as_str(), "run" | "failed" | "warn" | "one"));
+        ui.set_batch_control("".into());
         if !matches!(op.as_str(), "import" | "pdf-import") {
             ui.set_busy_page(page);
         }
@@ -1808,6 +1837,7 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
         let _ = weak.upgrade_in_event_loop(move |ui| {
             if busy {
                 ui.set_busy_page(-1);
+                ui.set_batch_running(false);
                 ui.set_busy(false)
             }
             let mut data = match result {
@@ -1864,7 +1894,19 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
             }
             if busy {
                 ui.set_status_kind(1);
-                ui.set_status("完成 / Done".into())
+                ui.set_status(
+                    match ui.get_batch_control().as_str() {
+                        "pause" => "已暂停 / Paused",
+                        "stop" => "已终止，保留已完成译文 / Stopped",
+                        "clear-jobs" => "队列已清空 / Queue cleared",
+                        _ => "完成 / Done",
+                    }
+                    .into(),
+                )
+            } else if op == "clear-jobs" {
+                ui.set_status("队列已清空 / Queue cleared".into());
+            } else if op == "remove-segments" {
+                ui.set_status("已移除选段 / Segments removed".into());
             }
             if ui.get_page() != page {
                 return;
@@ -2006,6 +2048,38 @@ pub fn dispatch(app: Arc<App>, ui: &Desktop, c: Command) {
                     }
                 };
             if page == 3 {
+                let can_remove = !ui.get_pdf_mode()
+                    && data["jobs"].as_array().is_some_and(|jobs| {
+                        jobs.iter().any(|j| {
+                            j["id"] == data["id"] && matches!(value(&j["kind"]), "txt" | "md")
+                        })
+                    });
+                ui.set_can_remove_segments(can_remove);
+                let mut marks = vec![false; rows.len()];
+                let mut anchor = -1;
+                if can_remove && value(&data["id"]) == ui.get_job_id().as_str() {
+                    let previous = app.rows.lock().unwrap();
+                    let selected: std::collections::HashSet<_> = ui
+                        .get_marks()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| *b)
+                        .filter_map(|(i, _)| previous[i]["index"].as_i64())
+                        .collect();
+                    let prev_anchor = previous
+                        .get(ui.get_mark_anchor() as usize)
+                        .and_then(|r| r["index"].as_i64());
+                    for (i, row) in rows.iter().enumerate() {
+                        let index = row["index"].as_i64();
+                        marks[i] = index.is_some_and(|id| selected.contains(&id));
+                        if prev_anchor == index {
+                            anchor = i as i32;
+                        }
+                    }
+                }
+                ui.set_mark_anchor(anchor);
+                ui.set_marked_count(marks.iter().filter(|b| **b).count() as i32);
+                ui.set_marks(std::rc::Rc::new(slint::VecModel::from(marks)).into());
                 ui.set_job_id(value(&data["id"]).into());
                 if let Some(jobs) = data["jobs"].as_array() {
                     ui.set_jobs(strings(jobs.iter().map(|j| {

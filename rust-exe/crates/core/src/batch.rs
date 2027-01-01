@@ -6,7 +6,7 @@ use crate::{
 use regex::Regex;
 use rusqlite::{Connection, Result, params};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use tokio_util::sync::CancellationToken;
 
@@ -14,7 +14,13 @@ use tokio_util::sync::CancellationToken;
 mod tests;
 
 #[derive(Default)]
-pub struct Queue(Mutex<HashMap<String, HashMap<i64, CancellationToken>>>);
+pub struct Queue(Mutex<HashMap<String, ActiveJob>>);
+
+#[derive(Default)]
+struct ActiveJob {
+    halt: CancellationToken,
+    tasks: HashMap<i64, CancellationToken>,
+}
 
 static PROTECTED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"`[^`\n]+`|</?[a-zA-Z][^>]*>|\{\{[^{}]+\}\}|\{[a-zA-Z0-9_.\-]+\}|%(?:\([a-zA-Z0-9_]+\))?[sdif]|⟦P\d+⟧").unwrap()
@@ -52,6 +58,7 @@ fn restore(text: &str, parts: &[String]) -> (String, String) {
 
 fn refresh(db: &Connection, id: &str) -> Result<()> {
     db.execute("UPDATE batch_jobs SET
+ total=(SELECT count(*) FROM batch_units WHERE job_id=?1),
  done=(SELECT count(*) FROM batch_units WHERE job_id=?1 AND status IN ('done','skipped')),
  failed=(SELECT count(*) FROM batch_units WHERE job_id=?1 AND status='failed'),updated_at=?2 WHERE job_id=?1",params![id,now()])?;
     Ok(())
@@ -122,6 +129,95 @@ fn list(db: &Connection, id: &str, export: bool) -> Result<Value> {
     Ok(json!({"jobs":jobs,"items":items,"id":id,"original":original}))
 }
 
+fn delete_job(db: &Connection, id: &str) -> Result<()> {
+    for table in ["images", "documents", "batch_units", "batch_jobs"] {
+        db.execute(&format!("DELETE FROM {table} WHERE job_id=?"), [id])?;
+    }
+    Ok(())
+}
+
+// Keep unit IDs stable for in-flight requests. The exporter copies gaps in the
+// original verbatim, so remove the same byte ranges from the saved document.
+fn remove_segments(db: &Connection, id: &str, selected: &HashSet<i64>) -> Result<bool> {
+    let invalid = rusqlite::Error::InvalidQuery;
+    if selected.is_empty() {
+        return Err(invalid);
+    }
+    let source: String = db.query_row(
+        "SELECT original FROM documents JOIN batch_jobs USING(job_id)
+         WHERE job_id=? AND parser_id IN ('txt','md')",
+        [id],
+        |r| r.get(0),
+    )?;
+    let mut stmt = db.prepare("SELECT unit_index,meta_json,source_text FROM batch_units WHERE job_id=? ORDER BY unit_index")?;
+    let rows = stmt
+        .query_map([id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>>>()?;
+    let mut output = String::with_capacity(source.len());
+    let mut cursor = 0;
+    let mut removed = 0;
+    let total = rows.len();
+    for (index, raw, text) in rows {
+        let mut meta: Value =
+            serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let offset = |key: &str| {
+            meta[key]
+                .as_u64()
+                .map(|v| v as usize)
+                .ok_or(rusqlite::Error::InvalidQuery)
+        };
+        let start = offset("byteStart")?;
+        let end = offset("byteEnd")?;
+        if start < cursor || source.get(start..end) != Some(text.as_str()) {
+            return Err(invalid);
+        }
+        output.push_str(&source[cursor..start]);
+        cursor = end;
+        if selected.contains(&index) {
+            db.execute(
+                "DELETE FROM batch_units WHERE job_id=? AND unit_index=?",
+                params![id, index],
+            )?;
+            removed += 1;
+        } else {
+            let shifted = output.len() != start;
+            meta["byteStart"] = json!(output.len());
+            output.push_str(&text);
+            if shifted {
+                meta["byteEnd"] = json!(output.len());
+                db.execute(
+                    "UPDATE batch_units SET meta_json=? WHERE job_id=? AND unit_index=?",
+                    params![meta.to_string(), id, index],
+                )?;
+            }
+        }
+    }
+    if removed != selected.len() {
+        return Err(invalid);
+    }
+    if removed == total {
+        delete_job(db, id)?;
+        return Ok(true);
+    }
+    output.push_str(&source[cursor..]);
+    db.execute(
+        "UPDATE documents SET original=? WHERE job_id=?",
+        params![output, id],
+    )?;
+    refresh(db, id)?;
+    db.execute(
+        "UPDATE batch_jobs SET status='done' WHERE job_id=? AND total=done AND status<>'running'",
+        [id],
+    )?;
+    Ok(false)
+}
+
 fn change(store: &mut Store, queue: &Queue, action: &Value) -> Result<Value> {
     let db = &mut store.db;
     let op = action["op"].as_str().unwrap_or_default();
@@ -136,27 +232,54 @@ fn change(store: &mut Store, queue: &Queue, action: &Value) -> Result<Value> {
                 |r| Ok(Value::String(r.get(0)?)),
             );
         }
-        "delete" => {
-            if queue.0.lock().unwrap().contains_key(&id) {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
+        "delete" | "clear-jobs" | "remove-segments" => {
+            let selected = action["indices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|v| v.as_i64().ok_or(rusqlite::Error::InvalidQuery))
+                .collect::<Result<HashSet<_>>>()?;
             let tx = db.transaction()?;
-            for table in ["images", "documents", "batch_units", "batch_jobs"] {
-                tx.execute(&format!("DELETE FROM {table} WHERE job_id=?"), [&id])?;
-            }
+            let whole = match op {
+                "clear-jobs" => {
+                    tx.execute_batch("DELETE FROM images; DELETE FROM documents; DELETE FROM batch_units; DELETE FROM batch_jobs;")?;
+                    true
+                }
+                "remove-segments" => remove_segments(&tx, &id, &selected)?,
+                _ => {
+                    delete_job(&tx, &id)?;
+                    true
+                }
+            };
             tx.commit()?;
-            id.clear();
+            for (job, active) in queue.0.lock().unwrap().iter() {
+                if op == "clear-jobs" || job == &id {
+                    if whole {
+                        active.halt.cancel();
+                    }
+                    for (index, token) in &active.tasks {
+                        if whole || selected.contains(index) {
+                            token.cancel();
+                        }
+                    }
+                }
+            }
+            if whole {
+                id.clear();
+            }
         }
         "pause" | "stop" => {
             db.execute(
                 "UPDATE batch_jobs SET status='paused' WHERE job_id=?",
                 [&id],
             )?;
-            if op == "stop"
-                && let Some(tasks) = queue.0.lock().unwrap().get(&id)
-            {
-                for t in tasks.values() {
-                    t.cancel();
+            if let Some(active) = queue.0.lock().unwrap().get(&id) {
+                active.halt.cancel();
+                if op == "stop" {
+                    db.execute("UPDATE batch_units SET status=CASE WHEN warn<>'' THEN 'done' ELSE 'pending' END WHERE job_id=? AND status='running'", [&id])?;
+                    for t in active.tasks.values() {
+                        t.cancel();
+                    }
                 }
             }
         }
@@ -168,7 +291,7 @@ fn change(store: &mut Store, queue: &Queue, action: &Value) -> Result<Value> {
                     .lock()
                     .unwrap()
                     .get(&id)
-                    .and_then(|tasks| tasks.get(&i))
+                    .and_then(|active| active.tasks.get(&i))
                 {
                     token.cancel()
                 }
@@ -305,6 +428,7 @@ fn claim(
         .unwrap()
         .entry(id.into())
         .or_default()
+        .tasks
         .insert(index, token);
     Ok(true)
 }
@@ -341,15 +465,17 @@ pub async fn run_job(
     mut request: Request,
     events: impl Fn(Value) -> bool,
 ) -> Result<(), String> {
-    let ids = {
+    let (ids, halt) = {
         let store = state.store.lock().unwrap();
         let mut active = queue.0.lock().unwrap();
         if active.contains_key(&id) {
             return Err("任务正在执行".into());
         }
         let ids = begin(&store.db, &id, &mode, &mut request)?;
-        active.insert(id.clone(), HashMap::new());
-        ids
+        let job = ActiveJob::default();
+        let halt = job.halt.clone();
+        active.insert(id.clone(), job);
+        (ids, halt)
     };
     use futures_util::StreamExt;
     let concurrency = request.batch_concurrency.unwrap_or(1).clamp(1, 3);
@@ -388,15 +514,16 @@ pub async fn run_job(
                 &parts,
             )?;
             if let Some(tasks) = queue.0.lock().unwrap().get_mut(id) {
-                tasks.remove(&index);
+                tasks.tasks.remove(&index);
             }
             events(json!({"index":index,"end":true}));
             Ok::<(), rusqlite::Error>(())
         }
     };
-    let mut pending = futures_util::stream::iter(ids)
-        .map(task)
-        .buffer_unordered(concurrency);
+    let mut pending =
+        futures_util::stream::iter(ids.into_iter().take_while(|_| !halt.is_cancelled()))
+            .map(task)
+            .buffer_unordered(concurrency);
     let mut run = Ok(());
     while let Some(result) = pending.next().await {
         if let Err(e) = result {
